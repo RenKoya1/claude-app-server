@@ -1,0 +1,50 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: rust (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-14]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # The integration tests drive the server against a Node mock sidecar.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: cargo check --workspace
+      - run: cargo test --workspace
+
+  sidecar:
+    name: sidecar
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: npm run test:sidecar
+      - name: Stage dist/sidecar and check the package contents
+        run: |
+          npm run build:sidecar
+          mkdir -p dist/sidecar
+          find sidecar/dist -maxdepth 1 -name '*.js' ! -name '*.test.js' -exec cp {} dist/sidecar/ \;
+          node scripts/check-pack.mjs

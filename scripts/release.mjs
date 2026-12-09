@@ -10,6 +10,7 @@
  * What it does locally:
  *   1. Verify the working tree is clean and on `main`.
  *   2. Precheck (CLAUDE.md hard rule): `cargo check --workspace`,
+ *      `cargo test --workspace`,
  *      scripts/build-local.sh (npm ci + tsc + cargo build + stage), sidecar
  *      typecheck + tests, a smoke test that runs a real turn against the
  *      freshly built launcher, and the npm pack content/size check.
@@ -124,6 +125,9 @@ function parseArgs(argv) {
 function precheck() {
   console.log("release: cargo check --workspace");
   run("cargo", ["check", "--workspace"]);
+
+  console.log("release: cargo test --workspace");
+  run("cargo", ["test", "--workspace"]);
 
   console.log("release: building local artifacts (npm ci + tsc + cargo + stage)");
   run("./scripts/build-local.sh", []);
