@@ -9,8 +9,9 @@ must-follow rules for agents live in [CLAUDE.md](CLAUDE.md).
 To cut a release you need **all** of the following. If you don't, stop:
 
 - Push access to `RenKoya1/claude-app-server` `main` (to push commits + tags).
-- `NPM_TOKEN` repository secret on the GitHub repo (set via
-  `gh secret set NPM_TOKEN --repo RenKoya1/claude-app-server`).
+- npm publish credentials for CI: either this workflow configured as a
+  trusted publisher on npmjs.com (preferred, see *Prerequisites*), or a
+  current `NPM_TOKEN` repository secret.
 - Local `gh` CLI authenticated to a GitHub account with the access above.
 - Working Claude credentials on the release machine (`claude login` or
   `ANTHROPIC_API_KEY`): the pre-release smoke test runs a real turn.
@@ -112,9 +113,16 @@ Never re-tag a published version.
 
 One-time configuration on the GitHub repository:
 
-- `NPM_TOKEN` repository secret — a granular token with publish rights
-  to `@renkoya1/claude-app-server`
-  (https://www.npmjs.com/settings/renkoya1/tokens). Add via:
+- **npm trusted publishing (preferred)** — on npmjs.com, package
+  `@renkoya1/claude-app-server` → Settings → Trusted Publisher → GitHub
+  Actions: user `RenKoya1`, repository `claude-app-server`, workflow
+  `release.yml`. The publish job (npm 11) then authenticates with its
+  OIDC token; nothing expires.
+- **Fallback: `NPM_TOKEN` repository secret** — a granular token with
+  publish rights to `@renkoya1/claude-app-server`
+  (https://www.npmjs.com/settings/renkoya1/tokens). npm write tokens
+  expire (at most 90 days), so this needs renewing before each release
+  that falls outside its lifetime. Add via:
   ```bash
   gh secret set NPM_TOKEN --repo RenKoya1/claude-app-server
   ```
@@ -183,8 +191,12 @@ automatically (`@anthropic-ai/sdk`, `@modelcontextprotocol/sdk`, `zod`),
 - **`npm ci` fails on the Linux runners** — `package-lock.json` must list
   every `@anthropic-ai/claude-agent-sdk-*` and `@esbuild/*` platform entry.
   Regenerate it from scratch (no `node_modules`) if one is missing.
-- **`npm publish` 401** — verify `NPM_TOKEN` is set, current, and has
-  publish scope to `@renkoya1`.
+- **`npm publish` 401, or E404 on `PUT …/@renkoya1%2fclaude-app-server`**
+  — npm could not authenticate: the trusted publisher is not configured
+  and `NPM_TOKEN` is missing or expired (v0.6.0 hit this). Fix the
+  credentials, then re-run publish for the existing tag: `gh workflow run
+  release.yml --ref main -f tag=vX.Y.Z -f publish=true` (the GitHub
+  Release step re-uploads assets if the release already exists).
 - **`gh release` 403** — the workflow needs `permissions: contents:
   write`; check `.github/workflows/release.yml`.
 - **check-pack fails** — something other than the launcher, compiled
