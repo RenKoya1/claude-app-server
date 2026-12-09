@@ -105,16 +105,64 @@ async fn main() -> anyhow::Result<()> {
     processor.spawn_ambient_listener();
 
     let mut incoming = transport.incoming;
-    while let Some(msg) = incoming.recv().await {
-        processor.clone().handle(msg).await;
+    let signal = shutdown_signal();
+    tokio::pin!(signal);
+    let mut stopped_by = None;
+    loop {
+        tokio::select! {
+            msg = incoming.recv() => match msg {
+                Some(msg) => processor.clone().handle(msg).await,
+                None => break,
+            },
+            sig = &mut signal => {
+                tracing::info!("received {}; shutting down", sig.0);
+                stopped_by = Some(sig);
+                break;
+            }
+        }
     }
 
-    if let Err(e) = sidecar.shutdown().await {
-        tracing::warn!("sidecar shutdown failed: {e}");
+    // Stop the sidecar (and the Claude Code processes it runs) instead of
+    // leaving them to notice the closed pipe. Bounded: a wedged sidecar
+    // must not keep the server alive.
+    match tokio::time::timeout(std::time::Duration::from_secs(3), sidecar.shutdown()).await {
+        Ok(Err(e)) => tracing::warn!("sidecar shutdown failed: {e}"),
+        Err(_) => tracing::warn!("sidecar shutdown timed out"),
+        Ok(Ok(())) => {}
     }
     drop(transport.outgoing);
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    if let Some((_, code)) = stopped_by {
+        // Shell convention for "terminated by signal N": 128 + N.
+        std::process::exit(code);
+    }
     Ok(())
+}
+
+/// Resolves on SIGINT / SIGTERM / SIGHUP with the signal's name and the
+/// conventional exit code (128 + signal number).
+async fn shutdown_signal() -> (&'static str, i32) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (mut term, mut hup) = match (signal(SignalKind::terminate()), signal(SignalKind::hangup())) {
+            (Ok(t), Ok(h)) => (t, h),
+            _ => {
+                let _ = tokio::signal::ctrl_c().await;
+                return ("SIGINT", 130);
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => ("SIGINT", 130),
+            _ = term.recv() => ("SIGTERM", 143),
+            _ = hup.recv() => ("SIGHUP", 129),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        ("SIGINT", 130)
+    }
 }
 
 async fn handle_subcommand(sub: Subcmd) -> anyhow::Result<()> {

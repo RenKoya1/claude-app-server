@@ -7,7 +7,7 @@
  * it can spawn it on demand.
  */
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { delimiter, dirname, join } from "node:path";
@@ -63,11 +63,35 @@ function findSidecar() {
   );
 }
 
+/**
+ * The binary normally arrives with postinstall, but package managers that
+ * block install scripts (pnpm >= 10, npm allowScripts / --ignore-scripts)
+ * skip it. Run the same download once on first start instead. Its output
+ * goes to stderr: stdout is the JSON-RPC channel.
+ */
+function downloadMissingBinary() {
+  if (process.env.CLAUDE_APP_SERVER_SKIP_DOWNLOAD === "1") return;
+  if (existsSync(join(PKG_ROOT, "crates"))) return; // source checkout: `npm run build`
+  const postinstall = join(PKG_ROOT, "scripts", "postinstall.mjs");
+  if (!existsSync(postinstall)) return;
+  process.stderr.write("launcher: claude-app-server binary missing; downloading it now\n");
+  spawnSync(process.execPath, [postinstall], { stdio: ["ignore", 2, 2] });
+}
+
+function findBinaryOrDownload() {
+  try {
+    return findBinary();
+  } catch {
+    downloadMissingBinary();
+    return findBinary();
+  }
+}
+
 function main() {
   let binary;
   let sidecar;
   try {
-    binary = findBinary();
+    binary = findBinaryOrDownload();
     sidecar = findSidecar();
   } catch (e) {
     process.stderr.write(`${e.message}\n`);
