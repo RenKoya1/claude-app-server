@@ -1239,14 +1239,27 @@ async function handleCommandAsync(cmd: InboundCommand): Promise<void> {
     }
     case "shutdown": {
       emit({ type: "ack", id: cmd.id, ok: true });
-      for (const session of sessions.values()) {
-        session.abort.abort();
-        session.input.close();
-      }
-      setTimeout(() => process.exit(0), 50);
+      stopAllSessionsAndExit();
       return;
     }
   }
+}
+
+/**
+ * Stop every session, killing its Claude Code subprocess now instead of
+ * leaving it to notice the closed pipe after we exit, then exit.
+ */
+function stopAllSessionsAndExit(): void {
+  for (const session of sessions.values()) {
+    session.abort.abort();
+    session.input.close();
+    try {
+      session.query?.close();
+    } catch {
+      // already closed
+    }
+  }
+  setTimeout(() => process.exit(0), 50);
 }
 
 // --- Entry point --------------------------------------------------------
@@ -1289,13 +1302,7 @@ function main(): void {
     }
   });
 
-  rl.on("close", () => {
-    for (const session of sessions.values()) {
-      session.abort.abort();
-      session.input.close();
-    }
-    setTimeout(() => process.exit(0), 50);
-  });
+  rl.on("close", stopAllSessionsAndExit);
 
   emit({ type: "ready" });
 }
