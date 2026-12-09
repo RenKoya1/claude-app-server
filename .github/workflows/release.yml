@@ -298,6 +298,14 @@ jobs:
               release-assets/*.tar.gz
           fi
 
+      # npm >= 11.5.1 publishes through npm trusted publishing (OIDC, this
+      # job's id-token) when the package has this workflow configured as a
+      # trusted publisher on npmjs.com; no long-lived token to expire. Falls
+      # back to the NPM_TOKEN secret otherwise.
+      - name: Use npm with trusted publishing support
+        if: steps.mode.outputs.publish == 'true'
+        run: npm install -g npm@11 && npm --version
+
       - name: npm publish
         if: steps.mode.outputs.publish == 'true'
         env:
