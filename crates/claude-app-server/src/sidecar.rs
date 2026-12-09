@@ -26,11 +26,13 @@ use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{broadcast, oneshot, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex as StdMutex;
+use tokio::sync::{mpsc, oneshot, Mutex};
 use tracing::{debug, error, info, warn};
 
-const ACK_TIMEOUT_SECS: u64 = 10;
-const BROADCAST_CAPACITY: usize = 1024;
+const ACK_TIMEOUT_SECS: u64 = 30;
+const READY_TIMEOUT_SECS: u64 = 15;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase", tag = "type")]
@@ -228,7 +230,13 @@ pub enum SidecarEvent {
         #[serde(default)] claude_code_version: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
-    SessionClosed { session_id: String, #[serde(default)] reason: Option<String> },
+    SessionClosed {
+        session_id: String,
+        #[serde(default)] reason: Option<String>,
+        /// The session was closed on request or replaced by a newer one
+        /// with the same id; the host must not treat it as a failure.
+        #[serde(default)] superseded: bool,
+    },
     #[serde(rename_all = "camelCase")]
     TurnStarted { session_id: String, turn_id: String },
     #[serde(rename_all = "camelCase")]
@@ -296,11 +304,19 @@ pub enum SidecarEvent {
         #[serde(default)] decision_reason: Option<String>,
         #[serde(default)] agent_id: Option<String>,
     },
+    /// Synthetic (never sent by the sidecar): the sidecar process exited.
+    /// Every live session is gone; the next command restarts the process.
+    #[serde(skip)]
+    SidecarExited,
     #[serde(rename_all = "camelCase")]
     TurnCompleted {
         session_id: String,
         turn_id: String,
         is_error: bool,
+        #[serde(default)] interrupted: bool,
+        #[serde(default)] subtype: Option<String>,
+        #[serde(default)] user_message_uuid: Option<String>,
+        #[serde(default)] last_message_uuid: Option<String>,
         #[serde(default)] result: Option<String>,
         #[serde(default)] errors: Option<Vec<String>>,
         #[serde(default)] usage: Option<Value>,
@@ -313,17 +329,59 @@ pub enum SidecarEvent {
     },
 }
 
+impl SidecarEvent {
+    /// The thread (sidecar session) an event belongs to, if any.
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            SidecarEvent::SessionReady { session_id }
+            | SidecarEvent::SessionInit { session_id, .. }
+            | SidecarEvent::SessionClosed { session_id, .. }
+            | SidecarEvent::TurnStarted { session_id, .. }
+            | SidecarEvent::AssistantDelta { session_id, .. }
+            | SidecarEvent::AssistantMessage { session_id, .. }
+            | SidecarEvent::ToolUse { session_id, .. }
+            | SidecarEvent::ToolResult { session_id, .. }
+            | SidecarEvent::Reasoning { session_id, .. }
+            | SidecarEvent::ReasoningDelta { session_id, .. }
+            | SidecarEvent::TokenUsageUpdated { session_id, .. }
+            | SidecarEvent::CompactBoundary { session_id, .. }
+            | SidecarEvent::ModelRerouted { session_id, .. }
+            | SidecarEvent::HookEvent { session_id, .. }
+            | SidecarEvent::PermissionRequest { session_id, .. }
+            | SidecarEvent::TurnCompleted { session_id, .. } => Some(session_id),
+            SidecarEvent::Ack { .. }
+            | SidecarEvent::Result { .. }
+            | SidecarEvent::Ready
+            | SidecarEvent::Log { .. }
+            | SidecarEvent::SidecarExited => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SidecarClient {
     inner: Arc<Inner>,
 }
 
+/// One running sidecar process. Replaced wholesale when the process dies.
+struct Proc {
+    generation: u64,
+    stdin: ChildStdin,
+    _child: Child,
+}
+
 struct Inner {
-    stdin: Mutex<ChildStdin>,
-    next_id: Mutex<u64>,
+    /// `None` while no process is running (before first spawn, or after the
+    /// previous one exited). The next command respawns it.
+    proc: Mutex<Option<Proc>>,
+    generation: AtomicU64,
+    next_id: AtomicU64,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<AckResult>>>>,
-    events_tx: broadcast::Sender<SidecarEvent>,
-    _child: Mutex<Child>,
+    /// Event subscribers. Unbounded so a slow consumer never silently loses
+    /// a turn's deltas or its `turnCompleted` (a bounded broadcast channel
+    /// dropped events on lag). Dead receivers are pruned on send. Lives
+    /// outside `Proc` so subscriptions survive a sidecar restart.
+    subscribers: Arc<StdMutex<Vec<mpsc::UnboundedSender<SidecarEvent>>>>,
 }
 
 #[derive(Debug)]
@@ -333,14 +391,43 @@ struct AckResult {
     payload: Option<Value>,
 }
 
+fn publish(subscribers: &StdMutex<Vec<mpsc::UnboundedSender<SidecarEvent>>>, event: SidecarEvent) {
+    let mut subs = subscribers.lock().unwrap_or_else(|e| e.into_inner());
+    subs.retain(|tx| tx.send(event.clone()).is_ok());
+}
+
 impl SidecarClient {
     /// Spawn the sidecar. Resolution order for the executable:
     ///   1. `CLAUDE_APP_SERVER_SIDECAR` env var (path to a node-runnable file
     ///      or a single shell command).
     ///   2. `claude/sidecar/dist/index.js` relative to the binary or cwd.
+    ///
+    /// If the process later exits, in-flight commands fail immediately,
+    /// subscribers receive `SidecarEvent::SidecarExited`, and the next
+    /// command transparently starts a fresh process.
     pub async fn spawn() -> anyhow::Result<Self> {
+        let client = SidecarClient {
+            inner: Arc::new(Inner {
+                proc: Mutex::new(None),
+                generation: AtomicU64::new(0),
+                next_id: AtomicU64::new(1),
+                pending: Arc::new(Mutex::new(HashMap::new())),
+                subscribers: Arc::new(StdMutex::new(Vec::new())),
+            }),
+        };
+        {
+            let mut guard = client.inner.proc.lock().await;
+            *guard = Some(client.start_process().await?);
+        }
+        Ok(client)
+    }
+
+    /// Start a sidecar process and wait for its `ready` frame. The caller
+    /// holds the `proc` lock, so two commands can never spawn two processes.
+    async fn start_process(&self) -> anyhow::Result<Proc> {
         let (cmd, args) = resolve_sidecar()?;
-        debug!(?cmd, ?args, "spawning sidecar");
+        let generation = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        debug!(?cmd, ?args, generation, "spawning sidecar");
         let mut child = Command::new(&cmd)
             .args(&args)
             .stdin(Stdio::piped())
@@ -354,38 +441,30 @@ impl SidecarClient {
         let stdout = child.stdout.take().context("sidecar has no stdout")?;
         let stderr = child.stderr.take().context("sidecar has no stderr")?;
 
-        let (events_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
-        let pending: Arc<Mutex<HashMap<String, oneshot::Sender<AckResult>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let (ready_tx, ready_rx) = oneshot::channel::<()>();
 
-        // Reader task — uses the same `pending` Arc that Inner will hold so
-        // that `dispatch` and the reader see one shared registry.
+        // Reader task.
         {
-            let events_tx = events_tx.clone();
-            let pending = pending.clone();
+            let inner = self.inner.clone();
             tokio::spawn(async move {
+                let mut ready_tx = Some(ready_tx);
                 let mut reader = BufReader::new(stdout);
                 let mut line = String::new();
                 loop {
                     line.clear();
                     match reader.read_line(&mut line).await {
-                        Ok(0) => {
-                            warn!("sidecar stdout closed");
-                            break;
-                        }
+                        Ok(0) => break,
                         Ok(_) => {
                             let trimmed = line.trim();
                             if trimmed.is_empty() { continue; }
                             match serde_json::from_str::<SidecarEvent>(trimmed) {
                                 Ok(SidecarEvent::Ack { id, ok, error }) => {
-                                    let mut guard = pending.lock().await;
-                                    if let Some(tx) = guard.remove(&id) {
+                                    if let Some(tx) = inner.pending.lock().await.remove(&id) {
                                         let _ = tx.send(AckResult { ok, error, payload: None });
                                     }
                                 }
                                 Ok(SidecarEvent::Result { id, payload }) => {
-                                    let mut guard = pending.lock().await;
-                                    if let Some(tx) = guard.remove(&id) {
+                                    if let Some(tx) = inner.pending.lock().await.remove(&id) {
                                         let _ = tx.send(AckResult {
                                             ok: true,
                                             error: None,
@@ -393,16 +472,17 @@ impl SidecarClient {
                                         });
                                     }
                                 }
-                                Ok(SidecarEvent::Log { level, msg }) => {
-                                    match level.as_str() {
-                                        "error" => error!(target: "sidecar", "{msg}"),
-                                        "warn" => warn!(target: "sidecar", "{msg}"),
-                                        _ => info!(target: "sidecar", "{msg}"),
+                                Ok(SidecarEvent::Log { level, msg }) => match level.as_str() {
+                                    "error" => error!(target: "sidecar", "{msg}"),
+                                    "warn" => warn!(target: "sidecar", "{msg}"),
+                                    _ => info!(target: "sidecar", "{msg}"),
+                                },
+                                Ok(SidecarEvent::Ready) => {
+                                    if let Some(tx) = ready_tx.take() {
+                                        let _ = tx.send(());
                                     }
                                 }
-                                Ok(event) => {
-                                    let _ = events_tx.send(event);
-                                }
+                                Ok(event) => publish(&inner.subscribers, event),
                                 Err(e) => {
                                     warn!("could not decode sidecar event '{}': {e}", trimmed);
                                 }
@@ -414,6 +494,10 @@ impl SidecarClient {
                         }
                     }
                 }
+                // Unblock a start_process still waiting for `ready` before
+                // taking the proc lock it holds.
+                drop(ready_tx.take());
+                Self::on_process_exit(&inner, generation).await;
             });
         }
 
@@ -431,63 +515,79 @@ impl SidecarClient {
             }
         });
 
-        let inner = Arc::new(Inner {
-            stdin: Mutex::new(stdin),
-            next_id: Mutex::new(1),
-            pending,
-            events_tx: events_tx.clone(),
-            _child: Mutex::new(child),
-        });
-
-        let client = SidecarClient { inner };
-
-        // Wait for the `ready` frame before returning. The sidecar emits it
-        // as soon as its readline loop is up.
-        let mut rx = events_tx.subscribe();
-        let ready_timeout = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            async {
-                loop {
-                    match rx.recv().await {
-                        Ok(SidecarEvent::Ready) => return Ok(()),
-                        Ok(_) => continue,
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(e) => return Err(anyhow!("sidecar closed before ready: {e}")),
-                    }
-                }
-            },
-        )
-        .await;
-        match ready_timeout {
+        match tokio::time::timeout(std::time::Duration::from_secs(READY_TIMEOUT_SECS), ready_rx).await {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => bail!(e),
-            Err(_) => bail!("sidecar did not emit ready within 10s"),
+            Ok(Err(_)) => bail!("sidecar exited before it was ready"),
+            Err(_) => bail!("sidecar did not emit ready within {READY_TIMEOUT_SECS}s"),
         }
+        Ok(Proc { generation, stdin, _child: child })
+    }
 
-        Ok(client)
+    /// The process with `generation` stopped producing output. Clear it (if
+    /// it is still the current one), fail every in-flight command, and tell
+    /// subscribers so active turns end instead of waiting forever.
+    async fn on_process_exit(inner: &Arc<Inner>, generation: u64) {
+        let was_current = {
+            let mut guard = inner.proc.lock().await;
+            match guard.as_ref() {
+                Some(p) if p.generation == generation => {
+                    *guard = None;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !was_current {
+            return;
+        }
+        error!("sidecar process exited; it will be restarted on the next request");
+        let drained: Vec<_> = inner.pending.lock().await.drain().collect();
+        for (_, tx) in drained {
+            let _ = tx.send(AckResult {
+                ok: false,
+                error: Some("sidecar process exited".into()),
+                payload: None,
+            });
+        }
+        publish(&inner.subscribers, SidecarEvent::SidecarExited);
     }
 
     /// Subscribe to the streaming event firehose. Each subscriber gets every
     /// event observed after the subscription; old events are not replayed.
-    pub fn subscribe(&self) -> broadcast::Receiver<SidecarEvent> {
-        self.inner.events_tx.subscribe()
+    /// Dropping the receiver unsubscribes.
+    pub fn subscribe(&self) -> mpsc::UnboundedReceiver<SidecarEvent> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.inner
+            .subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(tx);
+        rx
     }
 
     async fn next_id(&self) -> String {
-        let mut guard = self.inner.next_id.lock().await;
-        let id = *guard;
-        *guard += 1;
-        format!("c{id}")
+        format!("c{}", self.inner.next_id.fetch_add(1, Ordering::SeqCst))
     }
 
     async fn send_command(&self, command: OutboundCommand, id: &str) -> anyhow::Result<()> {
         let line = serde_json::to_string(&command)? + "\n";
-        let mut stdin = self.inner.stdin.lock().await;
-        stdin
-            .write_all(line.as_bytes())
-            .await
-            .with_context(|| format!("could not write sidecar command (id={id})"))?;
-        stdin.flush().await?;
+        let mut guard = self.inner.proc.lock().await;
+        if guard.is_none() {
+            if matches!(command, OutboundCommand::Shutdown { .. }) {
+                bail!("sidecar is not running");
+            }
+            warn!("restarting sidecar");
+            *guard = Some(self.start_process().await?);
+        }
+        let proc = guard.as_mut().expect("sidecar process present");
+        let write = async {
+            proc.stdin.write_all(line.as_bytes()).await?;
+            proc.stdin.flush().await
+        };
+        if let Err(e) = write.await {
+            // Broken pipe: the reader task will observe EOF and clean up.
+            return Err(anyhow!(e).context(format!("could not write sidecar command (id={id})")));
+        }
         Ok(())
     }
 
@@ -502,21 +602,27 @@ impl SidecarClient {
     ) -> anyhow::Result<Option<Value>> {
         let id = command_id(&command);
         let (tx, rx) = oneshot::channel();
-        {
-            let mut pending = self.inner.pending.lock().await;
-            pending.insert(id.clone(), tx);
+        self.inner.pending.lock().await.insert(id.clone(), tx);
+        if let Err(e) = self.send_command(command, &id).await {
+            self.inner.pending.lock().await.remove(&id);
+            return Err(e);
         }
-        self.send_command(command, &id).await?;
 
-        let ack = tokio::time::timeout(
+        let ack = match tokio::time::timeout(
             std::time::Duration::from_secs(ACK_TIMEOUT_SECS),
             rx,
         )
         .await
-        .map_err(|_| anyhow!("sidecar ack timeout for id={id}"))?
-        .map_err(|_| anyhow!("sidecar dropped pending ack for id={id}"))?;
+        {
+            Ok(Ok(ack)) => ack,
+            Ok(Err(_)) => bail!("sidecar dropped pending ack for id={id}"),
+            Err(_) => {
+                self.inner.pending.lock().await.remove(&id);
+                bail!("sidecar ack timeout for id={id}");
+            }
+        };
         if !ack.ok {
-            bail!("sidecar rejected command id={id}: {}", ack.error.unwrap_or_default());
+            bail!("{}", ack.error.unwrap_or_else(|| format!("sidecar rejected command id={id}")));
         }
         Ok(ack.payload)
     }

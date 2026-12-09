@@ -3,6 +3,7 @@
 use claude_app_server::outgoing::OutgoingSender;
 use claude_app_server::processor::MessageProcessor;
 use claude_app_server::rollouts::{default_dir, RolloutStore};
+use claude_app_server::sessions::{spawn_lifecycle_listener, SessionRegistry};
 use claude_app_server::sidecar::SidecarClient;
 use claude_app_server::thread_store::ThreadStore;
 use claude_app_server::ws_transport;
@@ -10,8 +11,6 @@ use claude_app_server_transport::StdioTransport;
 use clap::{Parser, Subcommand};
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
-
-const DEFAULT_MODEL: &str = "claude-opus-4-7";
 
 #[derive(Debug, Parser)]
 #[command(name = "claude-app-server", version, about = "Claude app server")]
@@ -21,7 +20,9 @@ struct Cli {
     #[arg(long, default_value = "stdio://")]
     listen: String,
 
-    /// Override the default model id. Falls back to ANTHROPIC_MODEL env then the compiled default.
+    /// Default model for threads that do not name one. Falls back to the
+    /// ANTHROPIC_MODEL env var; if neither is set the SDK picks (the user's
+    /// Claude Code settings).
     #[arg(long)]
     model: Option<String>,
 
@@ -57,7 +58,7 @@ async fn main() -> anyhow::Result<()> {
     let default_model = cli
         .model
         .or_else(|| std::env::var("ANTHROPIC_MODEL").ok())
-        .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+        .filter(|m| !m.is_empty());
 
     // Spawn the TypeScript sidecar before any client traffic arrives so that
     // the first `initialize` reply is already backed by a live agent loop.
@@ -69,6 +70,11 @@ async fn main() -> anyhow::Result<()> {
     let store = ThreadStore::with_rollouts(rollouts);
     store.replay_rollouts().await;
 
+    // Live sidecar sessions, shared by every connection, kept in sync with
+    // sessions that end on their own and with sidecar restarts.
+    let sessions = SessionRegistry::new();
+    spawn_lifecycle_listener(sessions.clone(), &sidecar);
+
     let listen = cli.listen.as_str();
     if listen == "off" {
         // Useful when the binary is being driven purely as a subcommand
@@ -77,7 +83,7 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     } else if listen.starts_with("ws://") {
         let addr = listen.trim_start_matches("ws://").parse()?;
-        ws_transport::serve(addr, sidecar, store, default_model).await?;
+        ws_transport::serve(addr, sidecar, store, default_model, sessions).await?;
         return Ok(());
     } else if !listen.starts_with("stdio://") {
         anyhow::bail!("unsupported --listen value: {listen}");
@@ -85,11 +91,13 @@ async fn main() -> anyhow::Result<()> {
 
     let transport = StdioTransport::spawn();
     let outgoing = OutgoingSender::new(transport.outgoing.clone());
-    let processor = Arc::new(MessageProcessor::with_store(
+    let processor = Arc::new(MessageProcessor::new(
         outgoing,
         sidecar.clone(),
         default_model,
         store,
+        sessions,
+        false,
     ));
     // Pump sidecar-originated ambient events (hooks, canUseTool, reasoning
     // deltas, token usage, compact boundaries, model reroutes, sessionInit)

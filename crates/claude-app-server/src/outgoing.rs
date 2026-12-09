@@ -20,6 +20,11 @@ impl OutgoingSender {
         Self { tx }
     }
 
+    /// The connection's writer is gone (client disconnected).
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
     pub async fn respond<R: Serialize>(&self, id: RequestId, result: &R) {
         let value = serde_json::to_value(result).unwrap_or(serde_json::json!({}));
         let _ = self.tx.send(make_response(id, value)).await;

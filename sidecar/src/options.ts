@@ -23,3 +23,66 @@ export function resolvePathToClaudeCodeExecutable(
   const fromEnv = env.CLAUDE_CODE_EXECUTABLE;
   return fromEnv ? fromEnv : undefined;
 }
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isUuid(value: unknown): value is string {
+  return typeof value === "string" && UUID_RE.test(value);
+}
+
+/**
+ * The SDK maps an omitted `systemPrompt` to "" (no system prompt at all).
+ * For an app server driving a coding agent the sensible default is Claude
+ * Code's own prompt, so `undefined` and `null` both select the
+ * `claude_code` preset. Anything else (a string, or an explicit preset
+ * object with `append`) is passed through untouched.
+ */
+export function resolveSystemPrompt(value: unknown): unknown {
+  if (value === undefined || value === null) {
+    return { type: "preset", preset: "claude_code" };
+  }
+  return value;
+}
+
+export interface SessionIdentityInputs {
+  /** Raw client options; an explicit resume/sessionId/continue wins. */
+  raw: Record<string, unknown>;
+  /** SDK session UUID derived from the thread id. */
+  sessionUuid?: unknown;
+  /** Thread was forked: SDK session UUID of the source thread. */
+  forkFromUuid?: unknown;
+  /** Thread was rolled back: resume only up to this message UUID. */
+  resumeAtUuid?: unknown;
+  /** Does an SDK transcript for this session id exist? */
+  exists: (sessionUuid: string) => Promise<boolean>;
+}
+
+/**
+ * Decide how the SDK session for a thread is opened, so the model keeps
+ * its conversation across server restarts and session recreates:
+ *
+ *   - transcript for `sessionUuid` exists  -> `resume` it
+ *   - forked thread, source transcript exists -> fork into `sessionUuid`
+ *   - otherwise                             -> new session with `sessionId`
+ *
+ * Starting a session with an existing `sessionId`, or resuming a missing
+ * one, makes the CLI fail, so the existence check is required. Returns
+ * the option keys to merge into the SDK `Options`.
+ */
+export async function resolveSessionIdentity(
+  inputs: SessionIdentityInputs,
+): Promise<Record<string, unknown>> {
+  const { raw, sessionUuid, forkFromUuid, resumeAtUuid, exists } = inputs;
+  if (raw.resume !== undefined || raw.sessionId !== undefined || raw.continue !== undefined) {
+    return {};
+  }
+  if (!isUuid(sessionUuid)) return {};
+  const resumeAt = isUuid(resumeAtUuid) ? { resumeSessionAt: resumeAtUuid } : {};
+  if (await exists(sessionUuid)) {
+    return { resume: sessionUuid, ...resumeAt };
+  }
+  if (isUuid(forkFromUuid) && (await exists(forkFromUuid))) {
+    return { resume: forkFromUuid, forkSession: true, sessionId: sessionUuid, ...resumeAt };
+  }
+  return { sessionId: sessionUuid };
+}

@@ -4,6 +4,7 @@ pub mod outgoing;
 pub mod processor;
 pub mod rollouts;
 pub mod schema_export;
+pub mod sessions;
 pub mod sidecar;
 pub mod thread_store;
 pub mod ws_transport;

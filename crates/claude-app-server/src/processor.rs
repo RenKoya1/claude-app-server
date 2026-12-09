@@ -7,7 +7,9 @@ use crate::outgoing::OutgoingSender;
 use crate::sidecar::{
     build_session_options, SidecarClient, SidecarEvent, SidecarSessionOptions, TurnInput,
 };
-use crate::thread_store::{ThreadStore, UnsubscribeStatus};
+use crate::sessions::SessionRegistry;
+use crate::thread_store::{StoredThread, ThreadStore, TurnOutcome, UnsubscribeStatus};
+use futures_util::FutureExt;
 use claude_app_server_protocol as proto;
 use proto::{
     ItemAgentMessageDeltaEvent, ItemCompletedEvent, ItemStartedEvent, JsonRpcMessage,
@@ -15,10 +17,11 @@ use proto::{
     ThreadStartResult, ThreadStartedEvent, ThreadStatus, ThreadStatusChangedEvent,
     TurnCompletedEvent, TurnStartResult, TurnStartedEvent, TurnStatus,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use tokio::sync::Mutex;
-use tracing::warn;
+use tokio::sync::{mpsc, Mutex};
+use tracing::{error, warn};
 use uuid::Uuid;
 
 pub struct MessageProcessor {
@@ -26,24 +29,32 @@ pub struct MessageProcessor {
     store: ThreadStore,
     sidecar: SidecarClient,
     initialized: Arc<Mutex<bool>>,
-    default_model: String,
-    /// Sidecar sessions we've created. We lazily create one the first time a
-    /// thread runs a turn, and reuse it for the thread's lifetime.
-    created_sessions: Arc<Mutex<HashSet<String>>>,
+    /// Model for threads that do not name one. `None` lets the SDK pick
+    /// (the user's Claude Code settings / `ANTHROPIC_MODEL`).
+    default_model: Option<String>,
+    /// Live sidecar sessions, shared by every connection. Sessions are
+    /// created lazily on a thread's first turn and recreated (resuming the
+    /// SDK transcript) if they end.
+    sessions: Arc<SessionRegistry>,
+    /// Threads this connection started, resumed, forked or ran a turn on.
+    /// With several WebSocket clients, ambient events (approval requests,
+    /// hooks, reasoning deltas) go only to connections attached to the
+    /// thread.
+    attached: Mutex<HashSet<String>>,
+    /// stdio has one client: it sees everything.
+    filter_ambient: bool,
     fs_watches: FsWatchRegistry,
     exec_registry: ExecRegistry,
 }
 
 impl MessageProcessor {
-    pub fn new(out: OutgoingSender, sidecar: SidecarClient, default_model: String) -> Self {
-        Self::with_store(out, sidecar, default_model, ThreadStore::new())
-    }
-
-    pub fn with_store(
+    pub fn new(
         out: OutgoingSender,
         sidecar: SidecarClient,
-        default_model: String,
+        default_model: Option<String>,
         store: ThreadStore,
+        sessions: Arc<SessionRegistry>,
+        filter_ambient: bool,
     ) -> Self {
         Self {
             out,
@@ -51,15 +62,40 @@ impl MessageProcessor {
             sidecar,
             initialized: Arc::new(Mutex::new(false)),
             default_model,
-            created_sessions: Arc::new(Mutex::new(HashSet::new())),
+            sessions,
+            attached: Mutex::new(HashSet::new()),
+            filter_ambient,
             fs_watches: FsWatchRegistry::new(),
             exec_registry: ExecRegistry::new(),
         }
     }
 
+    async fn attach(&self, thread_id: &str) {
+        if self.filter_ambient {
+            self.attached.lock().await.insert(thread_id.to_string());
+        }
+    }
+
+    /// Handle one inbound message. Requests run on their own task so a
+    /// slow one (`command/exec`, a sidecar round trip) never blocks the
+    /// connection, and a panic in a handler becomes an error response
+    /// instead of killing the server.
     pub async fn handle(self: Arc<Self>, msg: JsonRpcMessage) {
         match msg {
-            JsonRpcMessage::Request(req) => self.clone().dispatch_request(req).await,
+            JsonRpcMessage::Request(req) => {
+                let this = self.clone();
+                tokio::spawn(async move {
+                    let id = req.id.clone();
+                    let method = req.method.clone();
+                    let out = this.out.clone();
+                    let run = AssertUnwindSafe(this.dispatch_request(req)).catch_unwind();
+                    if run.await.is_err() {
+                        error!("handler for {method} panicked");
+                        out.error(id, proto::INTERNAL_ERROR, format!("internal error handling {method}"))
+                            .await;
+                    }
+                });
+            }
             JsonRpcMessage::Notification(n) => {
                 if n.method == proto::notification::INITIALIZED {
                     *self.initialized.lock().await = true;
@@ -77,7 +113,8 @@ impl MessageProcessor {
 
         if method != proto::request::INITIALIZE {
             if !*self.initialized.lock().await {
-                self.out.error(id, proto::INTERNAL_ERROR, "Not initialized").await;
+                // Same code as codex app-server (invalid request).
+                self.out.error(id, proto::INVALID_REQUEST, "Not initialized").await;
                 return;
             }
         }
@@ -230,7 +267,8 @@ impl MessageProcessor {
                 return;
             }
         };
-        let model = p.model.unwrap_or_else(|| self.default_model.clone());
+        // Empty = unset: the SDK uses the user's configured default model.
+        let model = p.model.or_else(|| self.default_model.clone()).unwrap_or_default();
         let customization: crate::thread_store::ThreadCustomization = p.sdk_options.into_iter().collect();
         let thread = self.store
             .create_with_customization(
@@ -241,6 +279,7 @@ impl MessageProcessor {
                 customization,
             )
             .await;
+        self.attach(&thread.id).await;
         let result = ThreadStartResult { thread: thread.clone() };
         self.out.respond(id, &result).await;
         self.out
@@ -260,6 +299,7 @@ impl MessageProcessor {
             self.out.error(id, proto::INTERNAL_ERROR, "Thread not found").await;
             return;
         };
+        self.attach(&p.thread_id).await;
         if p.exclude_turns.unwrap_or(false) {
             stored.thread.turns = vec![];
         } else {
@@ -284,6 +324,7 @@ impl MessageProcessor {
             self.out.error(id, proto::INTERNAL_ERROR, "Source thread not found").await;
             return;
         };
+        self.attach(&thread.id).await;
         let result = ThreadStartResult { thread: thread.clone() };
         self.out.respond(id, &result).await;
         self.out.thread_started(&ThreadStartedEvent { thread }).await;
@@ -324,11 +365,7 @@ impl MessageProcessor {
             }
         };
         // Best-effort: ask the sidecar to drop its session too.
-        if self.created_sessions.lock().await.remove(&p.thread_id) {
-            if let Err(e) = self.sidecar.close_session(&p.thread_id).await {
-                warn!("could not close sidecar session for {}: {e}", p.thread_id);
-            }
-        }
+        self.sessions.close(&self.sidecar, &p.thread_id).await;
         let archived = self.store.archive(&p.thread_id).await;
         self.out.respond_empty(id).await;
         if archived.is_some() {
@@ -340,7 +377,7 @@ impl MessageProcessor {
         // Prefer the live SDK list (Query.supportedModels()). Pick any live
         // session — model list is global. Fall back to a hardcoded list if
         // no session is open yet.
-        let live_session_id = self.created_sessions.lock().await.iter().next().cloned();
+        let live_session_id = self.sessions.any_live().await;
         if let Some(sid) = live_session_id {
             if let Ok(value) = self.sidecar.supported_models(&sid).await {
                 if let Some(arr) = value.get("data").and_then(|v| v.as_array()) {
@@ -366,23 +403,20 @@ impl MessageProcessor {
                 }
             }
         }
-        let data = vec![
-            ModelDescriptor {
-                id: "claude-opus-4-7".into(),
-                display_name: "Claude Opus 4.7".into(),
-                hidden: false,
-            },
-            ModelDescriptor {
-                id: "claude-sonnet-4-6".into(),
-                display_name: "Claude Sonnet 4.6".into(),
-                hidden: false,
-            },
-            ModelDescriptor {
-                id: "claude-haiku-4-5-20251001".into(),
-                display_name: "Claude Haiku 4.5".into(),
-                hidden: false,
-            },
-        ];
+        // No live session to ask: the current Claude model family.
+        let data = [
+            ("claude-opus-5-5", "Claude Opus 5.5"),
+            ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+            ("claude-haiku-5-5", "Claude Haiku 5.5"),
+            ("claude-fable-5-2", "Claude Fable 5.2"),
+        ]
+        .into_iter()
+        .map(|(id, name)| ModelDescriptor {
+            id: id.into(),
+            display_name: name.into(),
+            hidden: false,
+        })
+        .collect();
         self.out.respond(id, &ModelListResult { data }).await;
     }
 
@@ -400,6 +434,43 @@ impl MessageProcessor {
         }
     }
 
+    /// Make sure the thread has a live sidecar session, creating it (and
+    /// resuming its SDK transcript) if needed.
+    async fn ensure_session(
+        &self,
+        thread_id: &str,
+        stored: &StoredThread,
+        overrides: &SessionOverrides<'_>,
+    ) -> anyhow::Result<()> {
+        let opts = session_options_for(stored, overrides);
+        let sidecar = self.sidecar.clone();
+        self.sessions
+            .ensure(thread_id, || async move { sidecar.create_session(thread_id, Some(opts)).await })
+            .await
+            .map(|_| ())
+    }
+
+    /// Start a turn in the sidecar. If the session died between our last
+    /// look and now ("no such session"), recreate it once and retry.
+    async fn send_turn(
+        &self,
+        thread_id: &str,
+        stored: &StoredThread,
+        overrides: &SessionOverrides<'_>,
+        turn_id: &str,
+        inputs: Vec<TurnInput>,
+    ) -> anyhow::Result<()> {
+        self.ensure_session(thread_id, stored, overrides).await?;
+        match self.sidecar.turn(thread_id, turn_id, inputs.clone()).await {
+            Err(e) if e.to_string().contains("no such session") => {
+                self.sessions.remove(thread_id).await;
+                self.ensure_session(thread_id, stored, overrides).await?;
+                self.sidecar.turn(thread_id, turn_id, inputs).await
+            }
+            other => other,
+        }
+    }
+
     async fn handle_turn_start(self: Arc<Self>, id: proto::RequestId, params: serde_json::Value) {
         let p: proto::TurnStartParams = match serde_json::from_value(params) {
             Ok(p) => p,
@@ -412,36 +483,45 @@ impl MessageProcessor {
             self.out.error(id, proto::INTERNAL_ERROR, "Thread not found").await;
             return;
         };
-
-        // Lazily create the sidecar session.
-        let needs_create = {
-            let mut set = self.created_sessions.lock().await;
-            if set.contains(&p.thread_id) { false } else {
-                set.insert(p.thread_id.clone());
-                true
-            }
-        };
-        if needs_create {
-            let opts = build_session_options_for(
-                &p.model.clone().or(Some(stored.model.clone())),
-                &p.cwd.clone().or(stored.cwd.clone()),
-                &p.system_prompt.clone().or(stored.system_prompt.clone()),
-                &stored.customization,
-                &p.sdk_options,
-            );
-            if let Err(e) = self.sidecar.create_session(&p.thread_id, Some(opts)).await {
-                self.created_sessions.lock().await.remove(&p.thread_id);
-                self.out
-                    .error(id, proto::INTERNAL_ERROR, format!("sidecar create_session failed: {e}"))
-                    .await;
-                return;
-            }
+        if let Some(active) = self.store.active_turn(&p.thread_id).await {
+            self.out
+                .error(
+                    id,
+                    proto::INVALID_REQUEST,
+                    format!("thread {} already has an active turn {active}; use turn/steer or turn/interrupt", p.thread_id),
+                )
+                .await;
+            return;
         }
+        self.attach(&p.thread_id).await;
 
         let Some(turn) = self.store.start_turn(&p.thread_id, p.input.clone()).await else {
             self.out.error(id, proto::INTERNAL_ERROR, "Could not start turn").await;
             return;
         };
+
+        // Subscribe BEFORE issuing the turn so we don't miss the first
+        // delta. The receiver buffers until the listener task drains it.
+        let events = self.sidecar.subscribe();
+        let inputs: Vec<TurnInput> = p.input.clone().into_iter().map(Into::into).collect();
+        let overrides = SessionOverrides {
+            model: p.model.as_deref(),
+            cwd: p.cwd.as_deref(),
+            system_prompt: p.system_prompt.as_deref(),
+            per_turn: &p.sdk_options,
+        };
+        if let Err(e) = self.send_turn(&p.thread_id, &stored, &overrides, &turn.id, inputs).await {
+            let message = format!("could not start turn: {e}");
+            self.store
+                .finish_turn(&p.thread_id, &turn.id, TurnOutcome {
+                    status: TurnStatus::Failed,
+                    error: Some(message.clone()),
+                    ..Default::default()
+                })
+                .await;
+            self.out.error(id, proto::INTERNAL_ERROR, message).await;
+            return;
+        }
 
         let result = TurnStartResult { turn: turn.clone() };
         self.out.respond(id, &result).await;
@@ -457,186 +537,7 @@ impl MessageProcessor {
                 status: ThreadStatus::Active { active_flags: vec![] },
             })
             .await;
-
-        // Subscribe to sidecar events BEFORE issuing the turn so we don't
-        // miss the first delta.
-        let mut events = self.sidecar.subscribe();
-        let inputs: Vec<TurnInput> = p.input.clone().into_iter().map(Into::into).collect();
-        if let Err(e) = self.sidecar.turn(&p.thread_id, &turn.id, inputs).await {
-            self.out
-                .error(
-                    proto::RequestId::String(format!("turn-fail-{}", turn.id)),
-                    proto::INTERNAL_ERROR,
-                    format!("sidecar turn failed: {e}"),
-                )
-                .await;
-            // Still close out the turn so the client doesn't hang.
-            self.complete_turn(&p.thread_id, &turn.id, String::new(), TurnStatus::Failed, None)
-                .await;
-            return;
-        }
-
-        let store = self.store.clone();
-        let out = self.out.clone();
-        let thread_id = p.thread_id.clone();
-        let turn_id = turn.id.clone();
-
-        tokio::spawn(async move {
-            let mut last_text = String::new();
-            loop {
-                let event = match events.recv().await {
-                    Ok(e) => e,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        warn!("sidecar event subscriber lagged by {n}");
-                        continue;
-                    }
-                    Err(_) => break,
-                };
-                match event {
-                    SidecarEvent::AssistantDelta {
-                        session_id, turn_id: t, item_id, delta,
-                    } if session_id == thread_id && t == turn_id => {
-                        out.item_agent_message_delta(&ItemAgentMessageDeltaEvent {
-                            thread_id: thread_id.clone(),
-                            turn_id: turn_id.clone(),
-                            item_id,
-                            delta,
-                        })
-                        .await;
-                    }
-                    SidecarEvent::AssistantMessage {
-                        session_id, turn_id: t, item_id, text,
-                    } if session_id == thread_id && t == turn_id => {
-                        last_text = text.clone();
-                        out.item_completed(&ItemCompletedEvent {
-                            thread_id: thread_id.clone(),
-                            turn_id: turn_id.clone(),
-                            item: proto::Item::AgentMessage { id: item_id, text },
-                        })
-                        .await;
-                    }
-                    SidecarEvent::ToolUse {
-                        session_id, turn_id: t, tool_use_id, name, input,
-                    } if session_id == thread_id && t == turn_id => {
-                        let item = proto::Item::ToolUse {
-                            id: format!("tu_{}", Uuid::now_v7()),
-                            tool_use_id,
-                            name,
-                            input,
-                        };
-                        out.item_started(&ItemStartedEvent {
-                            thread_id: thread_id.clone(),
-                            turn_id: turn_id.clone(),
-                            item: item.clone(),
-                        })
-                        .await;
-                        out.item_completed(&ItemCompletedEvent {
-                            thread_id: thread_id.clone(),
-                            turn_id: turn_id.clone(),
-                            item,
-                        })
-                        .await;
-                    }
-                    SidecarEvent::ToolResult {
-                        session_id, turn_id: t, tool_use_id, content, is_error,
-                    } if session_id == thread_id && t == turn_id => {
-                        let item = proto::Item::ToolResult {
-                            id: format!("tr_{}", Uuid::now_v7()),
-                            tool_use_id,
-                            content,
-                            is_error,
-                        };
-                        out.item_started(&ItemStartedEvent {
-                            thread_id: thread_id.clone(),
-                            turn_id: turn_id.clone(),
-                            item: item.clone(),
-                        })
-                        .await;
-                        out.item_completed(&ItemCompletedEvent {
-                            thread_id: thread_id.clone(),
-                            turn_id: turn_id.clone(),
-                            item,
-                        })
-                        .await;
-                    }
-                    SidecarEvent::Reasoning {
-                        session_id, turn_id: t, item_id, text,
-                    } if session_id == thread_id && t == turn_id => {
-                        let item = proto::Item::Reasoning { id: item_id, text };
-                        out.item_completed(&ItemCompletedEvent {
-                            thread_id: thread_id.clone(),
-                            turn_id: turn_id.clone(),
-                            item,
-                        })
-                        .await;
-                    }
-                    SidecarEvent::TurnCompleted {
-                        session_id, turn_id: t, is_error, result, errors, usage, ..
-                    } if session_id == thread_id && t == turn_id => {
-                        let status = if is_error { TurnStatus::Failed } else { TurnStatus::Completed };
-                        let final_text = result
-                            .or_else(|| if !last_text.is_empty() { Some(last_text.clone()) } else { None })
-                            .unwrap_or_default();
-                        let token_usage = usage.and_then(parse_usage);
-                        let completed_turn = store
-                            .complete_turn(&thread_id, &turn_id, final_text.clone(), status)
-                            .await
-                            .unwrap_or_else(|| proto::Turn {
-                                id: turn_id.clone(),
-                                status,
-                                items: vec![],
-                                error: errors.as_ref().and_then(|v| v.first().cloned()),
-                            });
-                        out.turn_completed(&TurnCompletedEvent {
-                            thread_id: thread_id.clone(),
-                            turn: completed_turn,
-                            token_usage,
-                        })
-                        .await;
-                        out.thread_status_changed(&ThreadStatusChangedEvent {
-                            thread_id: thread_id.clone(),
-                            status: ThreadStatus::Idle,
-                        })
-                        .await;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        });
-    }
-
-    async fn complete_turn(
-        &self,
-        thread_id: &str,
-        turn_id: &str,
-        text: String,
-        status: TurnStatus,
-        token_usage: Option<proto::TokenUsage>,
-    ) {
-        let completed = self
-            .store
-            .complete_turn(thread_id, turn_id, text, status)
-            .await
-            .unwrap_or_else(|| proto::Turn {
-                id: turn_id.to_string(),
-                status,
-                items: vec![],
-                error: None,
-            });
-        self.out
-            .turn_completed(&TurnCompletedEvent {
-                thread_id: thread_id.to_string(),
-                turn: completed,
-                token_usage,
-            })
-            .await;
-        self.out
-            .thread_status_changed(&ThreadStatusChangedEvent {
-                thread_id: thread_id.to_string(),
-                status: ThreadStatus::Idle,
-            })
-            .await;
+        spawn_turn_listener(events, self.store.clone(), self.out.clone(), p.thread_id.clone(), turn.id.clone());
     }
 
     // --- New endpoints (v0.2.0) ----------------------------------------
@@ -664,10 +565,7 @@ impl MessageProcessor {
             .await;
         if matches!(status, UnsubscribeStatus::Unsubscribed) {
             // Best-effort: tell the sidecar to drop the session.
-            if let Err(e) = self.sidecar.close_session(&p.thread_id).await {
-                warn!("sidecar close_session failed: {e}");
-            }
-            self.created_sessions.lock().await.remove(&p.thread_id);
+            self.sessions.close(&self.sidecar, &p.thread_id).await;
             self.out
                 .notify(
                     proto::notification::THREAD_CLOSED,
@@ -724,7 +622,7 @@ impl MessageProcessor {
             Ok(v) => v,
             Err(e) => { self.out.error(id, proto::INVALID_PARAMS, format!("{e}")).await; return; }
         };
-        if !self.created_sessions.lock().await.contains(&p.thread_id) {
+        if !self.sessions.is_live(&p.thread_id).await {
             self.out
                 .error(id, proto::INTERNAL_ERROR, "thread has no active sidecar session")
                 .await;
@@ -746,7 +644,7 @@ impl MessageProcessor {
             Ok(v) => v,
             Err(e) => { self.out.error(id, proto::INVALID_PARAMS, format!("{e}")).await; return; }
         };
-        if !self.created_sessions.lock().await.contains(&p.thread_id) {
+        if !self.sessions.is_live(&p.thread_id).await {
             self.out
                 .error(id, proto::INTERNAL_ERROR, "thread has no active sidecar session")
                 .await;
@@ -839,7 +737,8 @@ impl MessageProcessor {
             .unwrap_or_else(|_| ".claude".into());
         let cwd = std::env::current_dir().ok().map(|p| p.to_string_lossy().into_owned());
         let result = proto::ConfigReadResult {
-            model: self.default_model.clone(),
+            // Empty: no server default; the SDK uses the user's configured model.
+            model: self.default_model.clone().unwrap_or_default(),
             claude_home,
             platform_family: std::env::consts::FAMILY.into(),
             platform_os: std::env::consts::OS.into(),
@@ -868,7 +767,7 @@ impl MessageProcessor {
         // Prefer Query.mcpServerStatus() against any live session for a
         // truthful snapshot of connection state. Falls back to the
         // sidecar's stateless aggregation (also Query-driven internally).
-        let sid = self.created_sessions.lock().await.iter().next().cloned();
+        let sid = self.sessions.any_live().await;
         if let Some(sid) = sid {
             if let Ok(value) = self.sidecar.mcp_server_status(&sid).await {
                 self.out.raw_response(id, value).await;
@@ -1064,7 +963,7 @@ impl MessageProcessor {
         let total = stored.turns.len();
         let mut all: Vec<_> = stored.turns.clone();
         if descending { all.reverse(); }
-        let end = (offset + limit).min(total);
+        let end = offset.saturating_add(limit).min(total);
         let slice = &all[offset.min(total)..end];
         let data: Vec<proto::TurnPage> = slice.iter().map(|t| {
             let items = if items_view == "full" {
@@ -1126,7 +1025,7 @@ impl MessageProcessor {
         // through Query.setX so it takes effect mid-session without
         // forcing a fork. Stored value is the source of truth on the
         // next recreate.
-        let live = self.created_sessions.lock().await.contains(&p.thread_id);
+        let live = self.sessions.is_live(&p.thread_id).await;
         if live {
             if let Some(m) = settings_clone.model.clone() {
                 if let Err(e) = self.sidecar.set_model(&p.thread_id, Some(m)).await {
@@ -1153,29 +1052,38 @@ impl MessageProcessor {
             Ok(v) => v,
             Err(e) => { self.out.error(id, proto::INVALID_PARAMS, format!("{e}")).await; return; }
         };
-        // Always update the in-memory turn array.
-        let Some(thread) = self.store.rollback(&p.thread_id, p.turns).await else {
+        if let Some(active) = self.store.active_turn(&p.thread_id).await {
+            self.out
+                .error(id, proto::INVALID_REQUEST, format!("cannot roll back while turn {active} is running"))
+                .await;
+            return;
+        }
+        let live = self.sessions.is_live(&p.thread_id).await;
+        let checkpointing = self
+            .store
+            .get(&p.thread_id)
+            .await
+            .map(|s| s.customization.get("enableFileCheckpointing") == Some(&serde_json::Value::Bool(true)))
+            .unwrap_or(false);
+        let Some(outcome) = self.store.rollback(&p.thread_id, p.turns).await else {
             self.out.error(id, proto::INTERNAL_ERROR, "Thread not found").await;
             return;
         };
-        // If file checkpointing is enabled for this thread, also rewind
-        // the on-disk state via the SDK. We rewind to the *target* user
-        // message — the one that became the latest after truncation.
-        let live = self.created_sessions.lock().await.contains(&p.thread_id);
+        // With file checkpointing on, restore files to their state before
+        // the earliest dropped turn (needs the live session).
         let mut rewound: Option<serde_json::Value> = None;
-        if live {
-            if let Some(target_turn) = thread.turns.last() {
-                let target_msg_id = target_turn.id.clone();
-                match self
-                    .sidecar
-                    .rewind_files(&p.thread_id, &target_msg_id, None)
-                    .await
-                {
+        if live && checkpointing {
+            if let Some(user_msg) = &outcome.first_dropped_user_message {
+                match self.sidecar.rewind_files(&p.thread_id, user_msg, None).await {
                     Ok(v) => rewound = Some(v),
                     Err(e) => warn!("rewindFiles failed: {e}"),
                 }
             }
         }
+        // Recreate the session so the model's context is cut to match: the
+        // next session resumes the transcript only up to the kept turns.
+        self.maybe_recreate_session(&p.thread_id).await;
+        let thread = outcome.thread;
         let payload = if let Some(r) = rewound {
             serde_json::json!({ "thread": thread, "rewindFiles": r })
         } else {
@@ -1220,6 +1128,9 @@ impl MessageProcessor {
                 disable_output_cap: false,
                 stream_stdout_stderr: false,
             };
+            let turn = store
+                .start_turn(&thread_id, vec![proto::InputChunk::Text { text: format!("! {}", params.command.last().cloned().unwrap_or_default()) }])
+                .await;
             let result = exec.run(params, out.clone()).await;
             let completed_item = match &result {
                 Ok(r) => proto::Item::AgentMessage {
@@ -1236,8 +1147,24 @@ impl MessageProcessor {
                 turn_id: item_id.clone(),
                 item: completed_item.clone(),
             }).await;
-            // Persist as a turn if rollouts enabled.
-            let _ = store.start_turn(&thread_id, vec![proto::InputChunk::Text { text: "! (shell)".into() }]).await;
+            // Record it as a finished turn (persisted when rollouts are on).
+            if let Some(turn) = turn {
+                let (text, status, error) = match &completed_item {
+                    proto::Item::AgentMessage { text, .. } => match &result {
+                        Ok(_) => (text.clone(), TurnStatus::Completed, None),
+                        Err(e) => (text.clone(), TurnStatus::Failed, Some(e.to_string())),
+                    },
+                    _ => (String::new(), TurnStatus::Completed, None),
+                };
+                store
+                    .finish_turn(&thread_id, &turn.id, TurnOutcome {
+                        agent_text: text,
+                        status,
+                        error,
+                        ..Default::default()
+                    })
+                    .await;
+            }
         });
     }
 
@@ -1419,37 +1346,28 @@ impl MessageProcessor {
             )
             .await;
 
-        // Emit the entered-review-mode item so clients can render UI state.
-        // We piggyback on the existing turn streaming loop by issuing a
-        // turn through the sidecar with the review prompt.
-        let needs_create = {
-            let mut set = self.created_sessions.lock().await;
-            if set.contains(&p.thread_id) { false } else {
-                set.insert(p.thread_id.clone());
-                true
+        // Run the review prompt as a regular streamed turn.
+        self.attach(&p.thread_id).await;
+        let events = self.sidecar.subscribe();
+        let no_overrides = HashMap::new();
+        let overrides = SessionOverrides::none(&no_overrides);
+        let inputs = vec![TurnInput::Text { text: prompt }];
+        if let Err(e) = self.send_turn(&p.thread_id, &stored, &overrides, &turn.id, inputs).await {
+            let message = format!("could not start review turn: {e}");
+            if let Some(t) = self
+                .store
+                .finish_turn(&p.thread_id, &turn.id, TurnOutcome {
+                    status: TurnStatus::Failed,
+                    error: Some(message.clone()),
+                    ..Default::default()
+                })
+                .await
+            {
+                emit_turn_failed(&self.out, &p.thread_id, t, &message).await;
             }
-        };
-        if needs_create {
-            let opts = build_session_options_for(
-                &Some(stored.model.clone()),
-                &stored.cwd.clone(),
-                &stored.system_prompt.clone(),
-                &stored.customization,
-                &std::collections::HashMap::new(),
-            );
-            if let Err(e) = self.sidecar.create_session(&p.thread_id, Some(opts)).await {
-                tracing::warn!("review create_session failed: {e}");
-                return;
-            }
+            return;
         }
-        let _ = self
-            .sidecar
-            .turn(
-                &p.thread_id,
-                &turn.id,
-                vec![crate::sidecar::TurnInput::Text { text: prompt }],
-            )
-            .await;
+        spawn_turn_listener(events, self.store.clone(), self.out.clone(), p.thread_id.clone(), turn.id.clone());
     }
 
     // --- thread/turns/items/list -------------------------------------
@@ -1482,7 +1400,7 @@ impl MessageProcessor {
         let mut items = turn.items.clone();
         if descending { items.reverse(); }
         let total = items.len();
-        let end = (offset + limit).min(total);
+        let end = offset.saturating_add(limit).min(total);
         let slice = if offset < total { items[offset..end].to_vec() } else { vec![] };
         let next_cursor = if end < total { Some(end.to_string()) } else { None };
         let backwards_cursor = if offset > 0 { Some(offset.to_string()) } else { None };
@@ -1501,8 +1419,8 @@ impl MessageProcessor {
         // Need a live session to call Query.accountInfo(). Pick the
         // requested thread, or fall back to any.
         let sid = match p.thread_id {
-            Some(t) if self.created_sessions.lock().await.contains(&t) => Some(t),
-            _ => self.created_sessions.lock().await.iter().next().cloned(),
+            Some(t) if self.sessions.is_live(&t).await => Some(t),
+            _ => self.sessions.any_live().await,
         };
         let Some(sid) = sid else {
             self.out
@@ -1619,12 +1537,10 @@ impl MessageProcessor {
     /// Close any live sidecar session for a thread so the next turn
     /// recreates it with the latest customization (agents, mcpServers,
     /// hooks, etc).
+    /// Close a live session so the next turn recreates it with the new
+    /// options. The SDK transcript is resumed, so the model keeps context.
     async fn maybe_recreate_session(&self, thread_id: &str) {
-        if self.created_sessions.lock().await.remove(thread_id) {
-            if let Err(e) = self.sidecar.close_session(thread_id).await {
-                warn!("close_session for recreate failed: {e}");
-            }
-        }
+        self.sessions.close(&self.sidecar, thread_id).await;
     }
 
     // --- MCP runtime steering ---------------------------------------
@@ -1640,7 +1556,7 @@ impl MessageProcessor {
             .upsert_customization_key(&p.thread_id, "mcpServers", p.servers.clone())
             .await;
         // Apply to the live session if any.
-        let live = self.created_sessions.lock().await.contains(&p.thread_id);
+        let live = self.sessions.is_live(&p.thread_id).await;
         if live {
             match self.sidecar.set_mcp_servers(&p.thread_id, p.servers).await {
                 Ok(value) => self.out.raw_response(id, value).await,
@@ -1660,7 +1576,7 @@ impl MessageProcessor {
             Ok(v) => v,
             Err(e) => { self.out.error(id, proto::INVALID_PARAMS, format!("{e}")).await; return; }
         };
-        let live = self.created_sessions.lock().await.contains(&p.thread_id);
+        let live = self.sessions.is_live(&p.thread_id).await;
         if live {
             if let Err(e) = self.sidecar.set_model(&p.thread_id, p.model.clone()).await {
                 self.out.error(id, proto::INTERNAL_ERROR, format!("setModel: {e}")).await;
@@ -1685,7 +1601,7 @@ impl MessageProcessor {
             Ok(v) => v,
             Err(e) => { self.out.error(id, proto::INVALID_PARAMS, format!("{e}")).await; return; }
         };
-        let live = self.created_sessions.lock().await.contains(&p.thread_id);
+        let live = self.sessions.is_live(&p.thread_id).await;
         if live {
             if let Err(e) = self
                 .sidecar
@@ -1721,17 +1637,23 @@ impl MessageProcessor {
     /// lifecycle, canUseTool approval requests).
     pub fn spawn_ambient_listener(self: &Arc<Self>) {
         let mut events = self.sidecar.subscribe();
-        let out = self.out.clone();
+        // Weak: the listener must not keep a closed connection alive.
+        let this = Arc::downgrade(self);
         tokio::spawn(async move {
-            loop {
-                let event = match events.recv().await {
-                    Ok(e) => e,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        warn!("ambient sidecar subscriber lagged by {n}");
-                        continue;
+            while let Some(event) = events.recv().await {
+                let Some(processor) = this.upgrade() else { break };
+                if processor.out.is_closed() {
+                    break;
+                }
+                if processor.filter_ambient {
+                    if let Some(thread_id) = event.session_id() {
+                        if !processor.attached.lock().await.contains(thread_id) {
+                            continue;
+                        }
                     }
-                    Err(_) => break,
-                };
+                }
+                let out = processor.out.clone();
+                drop(processor);
                 match event {
                     SidecarEvent::SessionInit {
                         session_id, sdk_session_id, model, tools, mcp_servers,
@@ -1816,41 +1738,324 @@ fn approval_method_for(tool_name: &str) -> &'static str {
     }
 }
 
-/// Compose a `SidecarSessionOptions` blob.
+/// Per-request overrides layered on top of a thread's stored options.
+struct SessionOverrides<'a> {
+    model: Option<&'a str>,
+    cwd: Option<&'a str>,
+    system_prompt: Option<&'a str>,
+    per_turn: &'a HashMap<String, serde_json::Value>,
+}
+
+impl<'a> SessionOverrides<'a> {
+    fn none(per_turn: &'a HashMap<String, serde_json::Value>) -> Self {
+        Self { model: None, cwd: None, system_prompt: None, per_turn }
+    }
+}
+
+/// Compose the SDK options for a thread's sidecar session.
 ///
 /// Layering (last write wins):
-///   1. ergonomic typed defaults (model, cwd, systemPrompt, permissionMode,
-///      includePartialMessages)
-///   2. the thread's stored customization (from `thread/start sdk_options`)
-///   3. the per-turn `sdk_options` map (from `turn/start sdk_options`)
-fn build_session_options_for(
-    model: &Option<String>,
-    cwd: &Option<String>,
-    system_prompt: &Option<String>,
-    thread_customization: &serde_json::Map<String, serde_json::Value>,
-    per_turn_overrides: &std::collections::HashMap<String, serde_json::Value>,
-) -> SidecarSessionOptions {
-    let mut typed: Vec<(&'static str, serde_json::Value)> = vec![
-        ("permissionMode", serde_json::Value::String("bypassPermissions".into())),
-        ("includePartialMessages", serde_json::Value::Bool(true)),
-    ];
+///   1. typed defaults: model, cwd, systemPrompt, includePartialMessages,
+///      and the permission mode (see below)
+///   2. the thread's stored customization (`thread/start` SDK options,
+///      `agent/define`, `mcpServer/set`, ...)
+///   3. the per-turn `turn/start` SDK options
+///   4. bridge keys that tell the sidecar which SDK session to open
+///      (resume / fork / rollback point), unless the client set its own
+///      `resume` / `sessionId` / `continue`.
+///
+/// Permission mode, when nobody set `permissionMode` explicitly:
+/// `thread/settings/update` wins; otherwise `default` when the client
+/// asked for approval requests (`bridgeCanUseTool`), because
+/// `bypassPermissions` skips them entirely; otherwise `bypassPermissions`
+/// (headless clients with no approval handler would have every tool
+/// denied).
+fn session_options_for(stored: &StoredThread, o: &SessionOverrides<'_>) -> SidecarSessionOptions {
+    let model = o
+        .model
+        .map(str::to_string)
+        .or_else(|| stored.settings.model.clone())
+        .or_else(|| Some(stored.model.clone()))
+        .filter(|m| !m.is_empty());
+    let cwd = o.cwd.map(str::to_string).or_else(|| stored.cwd.clone());
+    let system_prompt = o.system_prompt.map(str::to_string).or_else(|| stored.system_prompt.clone());
+
+    let explicit_mode = o.per_turn.contains_key("permissionMode")
+        || stored.customization.contains_key("permissionMode");
+    let bridged = o
+        .per_turn
+        .get("bridgeCanUseTool")
+        .or_else(|| stored.customization.get("bridgeCanUseTool"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let permission_mode = if explicit_mode {
+        None
+    } else if let Some(pm) = &stored.settings.permission_mode {
+        Some(pm.clone())
+    } else if bridged {
+        Some("default".to_string())
+    } else {
+        Some("bypassPermissions".to_string())
+    };
+
+    let mut typed: Vec<(&'static str, serde_json::Value)> =
+        vec![("includePartialMessages", serde_json::Value::Bool(true))];
+    if let Some(pm) = permission_mode {
+        typed.push(("permissionMode", serde_json::Value::String(pm)));
+    }
     if let Some(m) = model {
-        typed.push(("model", serde_json::Value::String(m.clone())));
+        typed.push(("model", serde_json::Value::String(m)));
     }
     if let Some(c) = cwd {
-        typed.push(("cwd", serde_json::Value::String(c.clone())));
+        typed.push(("cwd", serde_json::Value::String(c)));
     }
     if let Some(sp) = system_prompt {
-        typed.push(("systemPrompt", serde_json::Value::String(sp.clone())));
-    } else {
-        // `null` → sidecar uses the claude_code preset.
-        typed.push(("systemPrompt", serde_json::Value::Null));
+        typed.push(("systemPrompt", serde_json::Value::String(sp)));
     }
-    let mut merged = build_session_options(typed, thread_customization.clone());
-    for (k, v) in per_turn_overrides {
+    // (No systemPrompt -> the sidecar uses the claude_code preset.)
+    let mut merged = build_session_options(typed, stored.customization.clone());
+    for (k, v) in o.per_turn {
         merged.insert(k.clone(), v.clone());
     }
+    let client_picks_session = ["resume", "sessionId", "continue"]
+        .iter()
+        .any(|k| merged.contains_key(*k));
+    if !client_picks_session {
+        if let Some(uuid) = stored.sdk_session_uuid() {
+            merged.insert("bridgeSessionUuid".into(), serde_json::Value::String(uuid));
+        }
+        if let Some(src) = stored
+            .thread
+            .forked_from_id
+            .as_deref()
+            .and_then(crate::thread_store::sdk_uuid_for_thread)
+        {
+            merged.insert("bridgeForkFromUuid".into(), serde_json::Value::String(src));
+        }
+        if let Some(at) = &stored.resume_at {
+            merged.insert("bridgeResumeAtUuid".into(), serde_json::Value::String(at.clone()));
+        }
+    }
     merged
+}
+
+/// Tell the client a turn ended in failure: `error` notification (codex
+/// shape), `turn/completed` with the failed turn, thread back to idle.
+async fn emit_turn_failed(out: &OutgoingSender, thread_id: &str, turn: proto::Turn, message: &str) {
+    out.notify(
+        proto::notification::ERROR,
+        &serde_json::json!({
+            "error": { "message": message, "codexErrorInfo": null, "additionalDetails": null },
+            "willRetry": false,
+            "threadId": thread_id,
+            "turnId": turn.id,
+        }),
+    )
+    .await;
+    out.turn_completed(&TurnCompletedEvent {
+        thread_id: thread_id.to_string(),
+        turn,
+        token_usage: None,
+    })
+    .await;
+    out.thread_status_changed(&ThreadStatusChangedEvent {
+        thread_id: thread_id.to_string(),
+        status: ThreadStatus::Idle,
+    })
+    .await;
+}
+
+/// Stream one turn's sidecar events to the client until it ends. The turn
+/// always ends: on `turnCompleted`, or failed if its session closes or
+/// the sidecar process exits first.
+fn spawn_turn_listener(
+    mut events: mpsc::UnboundedReceiver<SidecarEvent>,
+    store: ThreadStore,
+    out: OutgoingSender,
+    thread_id: String,
+    turn_id: String,
+) {
+    tokio::spawn(async move {
+        let mut last_text = String::new();
+        while let Some(event) = events.recv().await {
+            match event {
+                SidecarEvent::AssistantDelta { session_id, turn_id: t, item_id, delta }
+                    if session_id == thread_id && t == turn_id =>
+                {
+                    out.item_agent_message_delta(&ItemAgentMessageDeltaEvent {
+                        thread_id: thread_id.clone(),
+                        turn_id: turn_id.clone(),
+                        item_id,
+                        delta,
+                    })
+                    .await;
+                }
+                SidecarEvent::AssistantMessage { session_id, turn_id: t, item_id, text }
+                    if session_id == thread_id && t == turn_id =>
+                {
+                    last_text = text.clone();
+                    out.item_completed(&ItemCompletedEvent {
+                        thread_id: thread_id.clone(),
+                        turn_id: turn_id.clone(),
+                        item: proto::Item::AgentMessage { id: item_id, text },
+                    })
+                    .await;
+                }
+                SidecarEvent::ToolUse { session_id, turn_id: t, tool_use_id, name, input }
+                    if session_id == thread_id && t == turn_id =>
+                {
+                    let item = proto::Item::ToolUse {
+                        id: format!("tu_{}", Uuid::now_v7()),
+                        tool_use_id,
+                        name,
+                        input,
+                    };
+                    out.item_started(&ItemStartedEvent {
+                        thread_id: thread_id.clone(),
+                        turn_id: turn_id.clone(),
+                        item: item.clone(),
+                    })
+                    .await;
+                    out.item_completed(&ItemCompletedEvent {
+                        thread_id: thread_id.clone(),
+                        turn_id: turn_id.clone(),
+                        item,
+                    })
+                    .await;
+                }
+                SidecarEvent::ToolResult { session_id, turn_id: t, tool_use_id, content, is_error }
+                    if session_id == thread_id && t == turn_id =>
+                {
+                    let item = proto::Item::ToolResult {
+                        id: format!("tr_{}", Uuid::now_v7()),
+                        tool_use_id,
+                        content,
+                        is_error,
+                    };
+                    out.item_started(&ItemStartedEvent {
+                        thread_id: thread_id.clone(),
+                        turn_id: turn_id.clone(),
+                        item: item.clone(),
+                    })
+                    .await;
+                    out.item_completed(&ItemCompletedEvent {
+                        thread_id: thread_id.clone(),
+                        turn_id: turn_id.clone(),
+                        item,
+                    })
+                    .await;
+                }
+                SidecarEvent::Reasoning { session_id, turn_id: t, item_id, text }
+                    if session_id == thread_id && t == turn_id =>
+                {
+                    out.item_completed(&ItemCompletedEvent {
+                        thread_id: thread_id.clone(),
+                        turn_id: turn_id.clone(),
+                        item: proto::Item::Reasoning { id: item_id, text },
+                    })
+                    .await;
+                }
+                SidecarEvent::TurnCompleted {
+                    session_id, turn_id: t, is_error, interrupted, subtype, result, errors, usage,
+                    user_message_uuid, last_message_uuid, ..
+                } if session_id == thread_id && t == turn_id => {
+                    let status = if interrupted {
+                        TurnStatus::Interrupted
+                    } else if is_error {
+                        TurnStatus::Failed
+                    } else {
+                        TurnStatus::Completed
+                    };
+                    let error = if is_error && !interrupted {
+                        Some(
+                            errors
+                                .as_ref()
+                                .and_then(|v| v.first().cloned())
+                                .or_else(|| subtype.clone())
+                                .unwrap_or_else(|| "turn failed".into()),
+                        )
+                    } else {
+                        None
+                    };
+                    let final_text = if is_error {
+                        last_text.clone()
+                    } else {
+                        result.or_else(|| (!last_text.is_empty()).then(|| last_text.clone())).unwrap_or_default()
+                    };
+                    let token_usage = usage.and_then(parse_usage);
+                    let completed = store
+                        .finish_turn(&thread_id, &turn_id, TurnOutcome {
+                            agent_text: final_text,
+                            status,
+                            error: error.clone(),
+                            user_message_uuid,
+                            last_message_uuid,
+                        })
+                        .await
+                        .unwrap_or_else(|| proto::Turn {
+                            id: turn_id.clone(),
+                            status,
+                            items: vec![],
+                            error: error.clone(),
+                        });
+                    if let Some(message) = &error {
+                        out.notify(
+                            proto::notification::ERROR,
+                            &serde_json::json!({
+                                "error": { "message": message, "codexErrorInfo": null, "additionalDetails": null },
+                                "willRetry": false,
+                                "threadId": thread_id,
+                                "turnId": turn_id,
+                            }),
+                        )
+                        .await;
+                    }
+                    out.turn_completed(&TurnCompletedEvent {
+                        thread_id: thread_id.clone(),
+                        turn: completed,
+                        token_usage,
+                    })
+                    .await;
+                    out.thread_status_changed(&ThreadStatusChangedEvent {
+                        thread_id: thread_id.clone(),
+                        status: ThreadStatus::Idle,
+                    })
+                    .await;
+                    return;
+                }
+                SidecarEvent::SessionClosed { session_id, reason, superseded }
+                    if session_id == thread_id && !superseded =>
+                {
+                    let message = match reason {
+                        Some(r) => format!("session ended before the turn finished: {r}"),
+                        None => "session ended before the turn finished".to_string(),
+                    };
+                    fail_turn(&store, &out, &thread_id, &turn_id, &message).await;
+                    return;
+                }
+                SidecarEvent::SidecarExited => {
+                    fail_turn(&store, &out, &thread_id, &turn_id, "sidecar process exited during the turn").await;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        fail_turn(&store, &out, &thread_id, &turn_id, "event stream closed").await;
+    });
+}
+
+async fn fail_turn(store: &ThreadStore, out: &OutgoingSender, thread_id: &str, turn_id: &str, message: &str) {
+    let turn = store
+        .finish_turn(thread_id, turn_id, TurnOutcome {
+            status: TurnStatus::Failed,
+            error: Some(message.to_string()),
+            ..Default::default()
+        })
+        .await;
+    // Only report it if this call is what ended the turn.
+    if let Some(turn) = turn.filter(|t| t.error.as_deref() == Some(message)) {
+        emit_turn_failed(out, thread_id, turn, message).await;
+    }
 }
 
 fn parse_usage(value: serde_json::Value) -> Option<proto::TokenUsage> {

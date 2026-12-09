@@ -10,6 +10,7 @@
 
 use crate::outgoing::OutgoingSender;
 use crate::processor::MessageProcessor;
+use crate::sessions::SessionRegistry;
 use crate::sidecar::SidecarClient;
 use crate::thread_store::ThreadStore;
 use axum::{
@@ -31,16 +32,18 @@ use tracing::{debug, info, warn};
 struct WsState {
     sidecar: SidecarClient,
     store: ThreadStore,
-    default_model: String,
+    default_model: Option<String>,
+    sessions: Arc<SessionRegistry>,
 }
 
 pub async fn serve(
     addr: SocketAddr,
     sidecar: SidecarClient,
     store: ThreadStore,
-    default_model: String,
+    default_model: Option<String>,
+    sessions: Arc<SessionRegistry>,
 ) -> anyhow::Result<()> {
-    let state = WsState { sidecar, store, default_model };
+    let state = WsState { sidecar, store, default_model, sessions };
     let app = Router::new()
         .route("/", get(ws_handler))
         .route("/healthz", get(healthz))
@@ -88,15 +91,17 @@ async fn handle_socket(socket: WebSocket, state: WsState) {
 
     let (out_tx, mut out_rx) = mpsc::channel::<JsonRpcMessage>(1024);
     let outgoing = OutgoingSender::new(out_tx);
-    let processor = Arc::new(MessageProcessor::with_store(
+    let processor = Arc::new(MessageProcessor::new(
         outgoing,
         state.sidecar.clone(),
         state.default_model.clone(),
         state.store.clone(),
+        state.sessions.clone(),
+        true,
     ));
-    // Each ws connection runs its own ambient listener so it sees the
-    // hook/permission/reasoning/sessionInit/etc. events its own threads
-    // generate.
+    // Each ws connection runs its own ambient listener, filtered to the
+    // threads this connection started/resumed/forked/ran turns on, so
+    // approval requests and hooks reach only the client that owns them.
     processor.spawn_ambient_listener();
 
     // Writer task: drain outbound messages into the websocket sink.

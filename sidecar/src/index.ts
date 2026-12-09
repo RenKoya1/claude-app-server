@@ -21,6 +21,7 @@
 
 import {
   query,
+  getSessionInfo,
   HOOK_EVENTS,
   type Options,
   type Query,
@@ -35,7 +36,15 @@ import {
   type McpServerConfig,
 } from "@anthropic-ai/claude-agent-sdk";
 import * as readline from "node:readline";
-import { resolvePathToClaudeCodeExecutable } from "./options.js";
+import { randomUUID } from "node:crypto";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { extname, join } from "node:path";
+import {
+  resolvePathToClaudeCodeExecutable,
+  resolveSessionIdentity,
+  resolveSystemPrompt,
+  type SessionIdentityInputs,
+} from "./options.js";
 
 // --- Permissive option blob ---------------------------------------------
 
@@ -61,6 +70,17 @@ type SessionOptionsRaw = Record<string, unknown> & {
    * HookJSONOutput. Default false (fire-and-forget).
    */
   bridgeHookResponses?: boolean;
+  /**
+   * SDK session UUID this thread maps to (the Rust side derives it from
+   * the thread id). The sidecar resumes the SDK session when its
+   * transcript exists, otherwise starts a new one with this id, so the
+   * model keeps its context across server restarts and session recreates.
+   */
+  bridgeSessionUuid?: string;
+  /** For forked threads: SDK session UUID to fork from on first start. */
+  bridgeForkFromUuid?: string;
+  /** For rolled-back threads: resume only up to this SDK message UUID. */
+  bridgeResumeAtUuid?: string;
 };
 
 // --- IPC frames ---------------------------------------------------------
@@ -161,7 +181,7 @@ type OutboundEvent =
       cwd?: string;
       claudeCodeVersion?: string;
     }
-  | { type: "sessionClosed"; sessionId: string; reason?: string }
+  | { type: "sessionClosed"; sessionId: string; reason?: string; superseded?: boolean }
   | { type: "turnStarted"; sessionId: string; turnId: string }
   | { type: "assistantDelta"; sessionId: string; turnId: string; itemId: string; delta: string }
   | { type: "assistantMessage"; sessionId: string; turnId: string; itemId: string; text: string }
@@ -221,6 +241,10 @@ type OutboundEvent =
       numTurns?: number;
       permissionDenials?: unknown[];
       structuredOutput?: unknown;
+      subtype?: string;
+      interrupted?: boolean;
+      userMessageUuid?: string;
+      lastMessageUuid?: string;
     }
   // Hook bridge ---------------------------------------------------------
   | {
@@ -307,6 +331,7 @@ interface PendingPermission {
   resolve: (result: PermissionResult) => void;
   reject: (err: Error) => void;
   toolUseID: string;
+  input: Record<string, unknown>;
 }
 
 interface PendingHook {
@@ -326,9 +351,37 @@ interface Session {
   cumulativeUsage: Record<string, number>;
   pendingPermissions: Map<string, PendingPermission>;
   pendingHooks: Map<string, PendingHook>;
+  /** Set by `interrupt`; the next `result` is reported as interrupted. */
+  interruptRequested: boolean;
+  /** UUID we stamped on the active turn's user message. */
+  activeUserMessageUuid: string | null;
+  /** UUID of the last assistant message seen in the active turn. */
+  lastAssistantUuid: string | null;
+  /** Error carried on the last assistant message (rate_limit, auth, ...). */
+  lastAssistantError: string | null;
 }
 
 const sessions = new Map<string, Session>();
+
+/**
+ * Why recently-ended sessions ended. Lets `turn` on a dead session report
+ * the root cause ("Native CLI binary ... not found") instead of a bare
+ * "no such session". Bounded so it cannot grow without limit.
+ */
+const closedReasons = new Map<string, string>();
+function rememberClosedReason(sessionId: string, reason: string): void {
+  closedReasons.delete(sessionId);
+  closedReasons.set(sessionId, reason);
+  while (closedReasons.size > 256) {
+    const oldest = closedReasons.keys().next().value;
+    if (oldest === undefined) break;
+    closedReasons.delete(oldest);
+  }
+}
+function noSuchSession(sessionId: string): string {
+  const why = closedReasons.get(sessionId);
+  return why ? `no such session (session ended: ${why})` : "no such session";
+}
 
 function newReqId(prefix: string): string {
   return `${prefix}_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
@@ -336,10 +389,17 @@ function newReqId(prefix: string): string {
 
 // --- Options builder ---------------------------------------------------
 
-const BRIDGE_KEYS = new Set(["bridgeCanUseTool", "bridgeHooks", "bridgeHookResponses"]);
+const BRIDGE_KEYS = new Set([
+  "bridgeCanUseTool",
+  "bridgeHooks",
+  "bridgeHookResponses",
+  "bridgeSessionUuid",
+  "bridgeForkFromUuid",
+  "bridgeResumeAtUuid",
+]);
 const HOOK_EVENT_NAMES: readonly SdkHookEvent[] = HOOK_EVENTS;
 
-function buildOptions(session: Session): Options {
+function buildOptions(session: Session, identity: Record<string, unknown>): Options {
   const raw = session.options ?? {};
   const opts: Record<string, unknown> = {};
 
@@ -374,10 +434,13 @@ function buildOptions(session: Session): Options {
     opts.allowDangerouslySkipPermissions = true;
   }
 
-  // systemPrompt sentinel: explicit `null` means "use claude_code preset".
-  if (opts.systemPrompt === null) {
-    opts.systemPrompt = { type: "preset", preset: "claude_code" };
-  }
+  // The SDK treats an omitted systemPrompt as "" (no system prompt at
+  // all). An app server for coding agents wants Claude Code's own prompt,
+  // so omitted / null both mean the claude_code preset.
+  opts.systemPrompt = resolveSystemPrompt(opts.systemPrompt);
+
+  // Session identity (resume / fork / fresh with a fixed id).
+  Object.assign(opts, identity);
 
   // mcpServers: clients pass plain JSON objects. The SDK accepts those
   // directly as McpServerConfig (process-transport variants). Anything
@@ -451,6 +514,7 @@ function makeCanUseTool(session: Session): CanUseTool {
         resolve,
         reject,
         toolUseID: options.toolUseID,
+        input,
       });
       emit({
         type: "permissionRequest",
@@ -482,11 +546,8 @@ function inputToBlocks(input: TurnInput[]): SDKUserMessage["message"]["content"]
       case "image":
         return { type: "image", source: { type: "url", url: chunk.url } };
       case "localImage": {
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        const fs = require("node:fs") as typeof import("node:fs");
-        const path = require("node:path") as typeof import("node:path");
-        const bytes = fs.readFileSync(chunk.path);
-        const ext = path.extname(chunk.path).slice(1).toLowerCase();
+        const bytes = readFileSync(chunk.path);
+        const ext = extname(chunk.path).slice(1).toLowerCase();
         const mediaType =
           ext === "jpg" || ext === "jpeg" ? "image/jpeg"
           : ext === "png" ? "image/png"
@@ -502,11 +563,34 @@ function inputToBlocks(input: TurnInput[]): SDKUserMessage["message"]["content"]
   }) as unknown as SDKUserMessage["message"]["content"];
 }
 
+async function sessionTranscriptExists(sessionUuid: string, cwd: unknown): Promise<boolean> {
+  try {
+    const dir = typeof cwd === "string" && cwd ? cwd : process.cwd();
+    return (await getSessionInfo(sessionUuid, { dir })) !== undefined;
+  } catch (e) {
+    log("warn", `getSessionInfo(${sessionUuid}) failed: ${e instanceof Error ? e.message : String(e)}`);
+    return false;
+  }
+}
+
 async function runSessionLoop(session: Session): Promise<void> {
-  const options = buildOptions(session);
+  // Yield first: createSession must register the session and ack before
+  // anything here can throw, or a synchronous failure would delete a
+  // session that was never registered and leave a zombie behind.
+  await null;
   let assistantItemId: string | null = null;
   let reasoningItemId: string | null = null;
+  let crashReason: string | null = null;
   try {
+    const raw = session.options ?? {};
+    const identity = await resolveSessionIdentity({
+      raw,
+      sessionUuid: raw.bridgeSessionUuid,
+      forkFromUuid: raw.bridgeForkFromUuid,
+      resumeAtUuid: raw.bridgeResumeAtUuid,
+      exists: (id) => sessionTranscriptExists(id, raw.cwd),
+    } satisfies SessionIdentityInputs);
+    const options = buildOptions(session, identity);
     const stream = query({ prompt: session.input, options });
     session.query = stream;
     for await (const message of stream) {
@@ -583,16 +667,18 @@ async function runSessionLoop(session: Session): Promise<void> {
         }
         case "assistant": {
           const am = message as unknown as {
+            uuid?: string;
+            parent_tool_use_id?: string | null;
             message?: { content?: Array<{ type: string; text?: string; id?: string; name?: string; input?: unknown; thinking?: string }>; usage?: unknown };
             error?: string;
           };
-          if (am.error) {
-            emit({
-              type: "modelRerouted",
-              sessionId: session.sessionId,
-              reason: am.error,
-            });
-          }
+          // Only main-thread messages are valid rollback points; subagent
+          // (sidechain) messages carry a parent_tool_use_id.
+          if (am.uuid && !am.parent_tool_use_id) session.lastAssistantUuid = am.uuid;
+          // `error` is an API-level failure class (rate_limit,
+          // authentication_failed, billing_error, ...). Surface it on the
+          // turn's completion instead of mislabelling it a model reroute.
+          if (am.error) session.lastAssistantError = am.error;
           const blocks = am.message?.content ?? [];
           for (const block of blocks) {
             if (block.type === "text" && block.text) {
@@ -658,6 +744,7 @@ async function runSessionLoop(session: Session): Promise<void> {
         case "result": {
           const turnId = session.activeTurnId ?? "";
           const r = message as unknown as {
+            subtype?: string;
             is_error: boolean;
             usage?: unknown;
             modelUsage?: unknown;
@@ -669,6 +756,14 @@ async function runSessionLoop(session: Session): Promise<void> {
             permission_denials?: unknown[];
             structured_output?: unknown;
           };
+          const interrupted = session.interruptRequested;
+          let errors = r.errors;
+          if (r.is_error && !interrupted && (!errors || errors.length === 0)) {
+            const why = session.lastAssistantError
+              ? `${session.lastAssistantError}${r.result ? `: ${r.result}` : ""}`
+              : r.result ?? r.subtype ?? "turn failed";
+            errors = [why];
+          }
           emit({
             type: "turnCompleted",
             sessionId: session.sessionId,
@@ -680,11 +775,18 @@ async function runSessionLoop(session: Session): Promise<void> {
             durationMs: r.duration_ms,
             numTurns: r.num_turns,
             result: r.result,
-            errors: r.errors,
+            errors,
             permissionDenials: r.permission_denials,
             structuredOutput: r.structured_output,
+            subtype: r.subtype,
+            interrupted: interrupted || undefined,
+            userMessageUuid: session.activeUserMessageUuid ?? undefined,
+            lastMessageUuid: session.lastAssistantUuid ?? undefined,
           });
           session.activeTurnId = null;
+          session.activeUserMessageUuid = null;
+          session.interruptRequested = false;
+          session.lastAssistantError = null;
           assistantItemId = null;
           reasoningItemId = null;
           break;
@@ -693,6 +795,7 @@ async function runSessionLoop(session: Session): Promise<void> {
     }
   } catch (e) {
     const err = e instanceof Error ? e.message : String(e);
+    crashReason = err;
     log("error", `session ${session.sessionId} loop crashed: ${err}`);
     if (session.activeTurnId) {
       emit({
@@ -701,15 +804,32 @@ async function runSessionLoop(session: Session): Promise<void> {
         turnId: session.activeTurnId,
         isError: true,
         errors: [err],
+        interrupted: session.interruptRequested || undefined,
+        userMessageUuid: session.activeUserMessageUuid ?? undefined,
       });
+      session.activeTurnId = null;
     }
   } finally {
     session.query = null;
-    emit({ type: "sessionClosed", sessionId: session.sessionId });
-    sessions.delete(session.sessionId);
+    session.input.close();
+    // Only remove the map entry if it is still ours: closeSession may have
+    // already removed it and a new session with the same id may exist.
+    const isCurrent = sessions.get(session.sessionId) === session;
+    if (isCurrent) sessions.delete(session.sessionId);
+    if (crashReason) rememberClosedReason(session.sessionId, crashReason);
+    emit({
+      type: "sessionClosed",
+      sessionId: session.sessionId,
+      ...(crashReason ? { reason: crashReason } : {}),
+      // Closed on request or replaced by a newer session with the same id:
+      // the host already knows, and must not drop the newer session.
+      ...(isCurrent ? {} : { superseded: true }),
+    });
     // Reject any pending bridge callbacks so the SDK does not hang.
     for (const [, p] of session.pendingPermissions) p.reject(new Error("session closed"));
     for (const [, h] of session.pendingHooks) h.reject(new Error("session closed"));
+    session.pendingPermissions.clear();
+    session.pendingHooks.clear();
   }
 }
 
@@ -719,10 +839,11 @@ function cryptoRandom(): string {
 
 async function requireQuery(session: Session): Promise<Query> {
   if (session.query) return session.query;
-  // Stream loop sets session.query right after `query({})` returns — wait
-  // up to 2s for it.
+  // The loop sets session.query once identity resolution finished and
+  // `query({})` returned — wait up to 10s for it.
   const start = Date.now();
-  while (!session.query && Date.now() - start < 2000) {
+  while (!session.query && Date.now() - start < 10000) {
+    if (sessions.get(session.sessionId) !== session) throw new Error(noSuchSession(session.sessionId));
     await new Promise((r) => setTimeout(r, 10));
   }
   if (!session.query) throw new Error("query handle not ready");
@@ -743,9 +864,14 @@ function handleCommand(cmd: InboundCommand): void {
 async function handleCommandAsync(cmd: InboundCommand): Promise<void> {
   switch (cmd.type) {
     case "createSession": {
-      if (sessions.has(cmd.sessionId)) {
-        emit({ type: "ack", id: cmd.id, ok: false, error: "session already exists" });
-        return;
+      const previous = sessions.get(cmd.sessionId);
+      if (previous) {
+        // The host only creates a session it believes is gone, so a
+        // leftover one is stale: replace it rather than wedging the thread.
+        log("warn", `createSession: replacing existing session ${cmd.sessionId}`);
+        sessions.delete(cmd.sessionId);
+        previous.input.close();
+        previous.abort.abort();
       }
       const session: Session = {
         sessionId: cmd.sessionId,
@@ -759,9 +885,16 @@ async function handleCommandAsync(cmd: InboundCommand): Promise<void> {
         cumulativeUsage: {},
         pendingPermissions: new Map(),
         pendingHooks: new Map(),
+        interruptRequested: false,
+        activeUserMessageUuid: null,
+        lastAssistantUuid: null,
+        lastAssistantError: null,
       };
-      session.loopPromise = runSessionLoop(session);
       sessions.set(cmd.sessionId, session);
+      closedReasons.delete(cmd.sessionId);
+      // runSessionLoop yields before doing any work, so the session is
+      // registered (and acked) before a failure can tear it down.
+      session.loopPromise = runSessionLoop(session);
       emit({ type: "ack", id: cmd.id, ok: true });
       emit({ type: "sessionReady", sessionId: cmd.sessionId });
       return;
@@ -769,7 +902,7 @@ async function handleCommandAsync(cmd: InboundCommand): Promise<void> {
     case "turn": {
       const session = sessions.get(cmd.sessionId);
       if (!session) {
-        emit({ type: "ack", id: cmd.id, ok: false, error: "no such session" });
+        emit({ type: "ack", id: cmd.id, ok: false, error: noSuchSession(cmd.sessionId) });
         return;
       }
       if (session.activeTurnId) {
@@ -781,13 +914,20 @@ async function handleCommandAsync(cmd: InboundCommand): Promise<void> {
         });
         return;
       }
+      // Build the content first: a bad localImage path must fail this
+      // command, not leave the session stuck with an active turn.
+      const content = inputToBlocks(cmd.input);
+      const userMessageUuid = randomUUID();
       session.activeTurnId = cmd.turnId;
+      session.activeUserMessageUuid = userMessageUuid;
+      session.lastAssistantError = null;
       session.input.push({
         type: "user",
-        message: { role: "user", content: inputToBlocks(cmd.input) },
+        uuid: userMessageUuid,
+        message: { role: "user", content },
         parent_tool_use_id: null,
         session_id: session.sdkSessionId ?? session.sessionId,
-      });
+      } as SDKUserMessage);
       emit({ type: "ack", id: cmd.id, ok: true });
       emit({ type: "turnStarted", sessionId: cmd.sessionId, turnId: cmd.turnId });
       return;
@@ -807,9 +947,10 @@ async function handleCommandAsync(cmd: InboundCommand): Promise<void> {
         });
         return;
       }
+      const steerContent = inputToBlocks(cmd.input);
       session.input.push({
         type: "user",
-        message: { role: "user", content: inputToBlocks(cmd.input) },
+        message: { role: "user", content: steerContent },
         parent_tool_use_id: null,
         session_id: session.sdkSessionId ?? session.sessionId,
       });
@@ -836,6 +977,7 @@ async function handleCommandAsync(cmd: InboundCommand): Promise<void> {
         emit({ type: "ack", id: cmd.id, ok: false, error: "no such session" });
         return;
       }
+      if (session.activeTurnId) session.interruptRequested = true;
       try {
         const q = await requireQuery(session);
         await q.interrupt();
@@ -876,6 +1018,9 @@ async function handleCommandAsync(cmd: InboundCommand): Promise<void> {
         emit({ type: "ack", id: cmd.id, ok: false, error: "no such session" });
         return;
       }
+      // Drop the map entry now so an immediate createSession with the same
+      // id succeeds; the loop's finally only deletes its own entry.
+      sessions.delete(cmd.sessionId);
       session.input.close();
       session.abort.abort();
       emit({ type: "ack", id: cmd.id, ok: true });
@@ -967,7 +1112,8 @@ async function handleCommandAsync(cmd: InboundCommand): Promise<void> {
         if (r.behavior === "allow") {
           p.resolve({
             behavior: "allow",
-            updatedInput: r.updatedInput ?? {},
+            // Allow without updatedInput means "run it as requested".
+            updatedInput: r.updatedInput ?? p.input,
             updatedPermissions: r.updatedPermissions,
             toolUseID: p.toolUseID,
           });
@@ -1001,22 +1147,20 @@ async function handleCommandAsync(cmd: InboundCommand): Promise<void> {
       // Filesystem scan — same as before, but if a session exists, also
       // merge `Query.supportedCommands()` so SDK-loaded slash commands
       // appear too. We fall back to fs scan when no session is open yet.
-      const fs = require("node:fs") as typeof import("node:fs");
-      const path = require("node:path") as typeof import("node:path");
       const cwds = cmd.cwds ?? [];
-      const homes = [process.env.CLAUDE_HOME ?? path.join(process.env.HOME ?? "", ".claude")];
+      const homes = [process.env.CLAUDE_HOME ?? join(process.env.HOME ?? "", ".claude")];
       const data: Array<{ name: string; path: string; description?: string; cwd?: string }> = [];
-      for (const root of [...homes, ...cwds.map((c) => path.join(c, ".claude"))]) {
-        const skillsDir = path.join(root, "skills");
-        if (!fs.existsSync(skillsDir)) continue;
+      for (const root of [...homes, ...cwds.map((c) => join(c, ".claude"))]) {
+        const skillsDir = join(root, "skills");
+        if (!existsSync(skillsDir)) continue;
         let entries: string[];
-        try { entries = fs.readdirSync(skillsDir); } catch { continue; }
+        try { entries = readdirSync(skillsDir); } catch { continue; }
         for (const entry of entries) {
-          const skillPath = path.join(skillsDir, entry, "SKILL.md");
-          if (!fs.existsSync(skillPath)) continue;
+          const skillPath = join(skillsDir, entry, "SKILL.md");
+          if (!existsSync(skillPath)) continue;
           let description: string | undefined;
           try {
-            const text = fs.readFileSync(skillPath, "utf8");
+            const text = readFileSync(skillPath, "utf8");
             const match = /^description:\s*(.+)$/m.exec(text);
             if (match) description = match[1].trim();
           } catch {}
@@ -1098,6 +1242,17 @@ async function handleCommandAsync(cmd: InboundCommand): Promise<void> {
 function main(): void {
   process.stdin.on("error", (err) => {
     process.stderr.write(`stdin error: ${err}\n`);
+  });
+  // One stray rejection must not take every session down with it.
+  process.on("unhandledRejection", (reason) => {
+    log("error", `unhandled rejection: ${reason instanceof Error ? reason.stack ?? reason.message : String(reason)}`);
+  });
+  // An uncaught exception leaves the process in an unknown state: report
+  // it and exit so the Rust side restarts a clean sidecar (sessions are
+  // resumed from their SDK transcripts on the next turn).
+  process.on("uncaughtException", (err) => {
+    try { log("error", `uncaught exception: ${err.stack ?? err.message}`); } catch {}
+    process.exit(70);
   });
 
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });

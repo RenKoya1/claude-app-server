@@ -10,7 +10,7 @@
 
 use chrono::Utc;
 use claude_app_server_protocol::{
-    InputChunk, Item, Thread, ThreadStatus, Turn, TurnStatus,
+    InputChunk, Item, Thread, ThreadSettings, ThreadStatus, Turn, TurnStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -39,12 +39,46 @@ pub enum RolloutEvent {
         model: String,
         system_prompt: Option<String>,
         cwd: Option<String>,
+        /// SDK options the thread was started with (permission mode,
+        /// allowed tools, bridges, ...). Absent in files written before
+        /// 0.6, which replay with no customization.
+        #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+        customization: serde_json::Map<String, serde_json::Value>,
         ts: i64,
     },
     NameSet { name: String, ts: i64 },
     TurnStarted { turn_id: String, input: Vec<InputChunk>, ts: i64 },
     ItemAppended { turn_id: String, item: Item, ts: i64 },
-    TurnCompleted { turn_id: String, status: TurnStatus, ts: i64 },
+    TurnCompleted {
+        turn_id: String,
+        status: TurnStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        /// SDK message UUIDs for this turn, used for rollback.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_message_uuid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_message_uuid: Option<String>,
+        ts: i64,
+    },
+    /// Full snapshot of the thread's SDK customization after a change.
+    CustomizationSet {
+        customization: serde_json::Map<String, serde_json::Value>,
+        ts: i64,
+    },
+    /// Full snapshot of `thread/settings/update` state after a change.
+    SettingsSet { settings: ThreadSettings, ts: i64 },
+    /// The last `turns` turns were rolled back.
+    RolledBack { turns: u32, ts: i64 },
+    /// How the next SDK session for this thread is opened (see
+    /// `StoredThread::sdk_session_uuid` / `resume_at`).
+    SdkSessionSet {
+        #[serde(default)]
+        sdk_session_uuid: Option<String>,
+        #[serde(default)]
+        resume_at: Option<String>,
+        ts: i64,
+    },
     Archived { ts: i64 },
     Unarchived { ts: i64 },
     Closed { ts: i64 },
@@ -150,6 +184,11 @@ impl RolloutStore {
         let mut name: Option<String> = None;
         let mut turns: Vec<Turn> = Vec::new();
         let mut archived = false;
+        let mut customization = serde_json::Map::new();
+        let mut settings = ThreadSettings::default();
+        let mut turn_uuids: HashMap<String, TurnUuids> = HashMap::new();
+        let mut sdk_session_uuid: Option<String> = None;
+        let mut resume_at: Option<String> = None;
 
         for line in reader.lines() {
             let line = line?;
@@ -169,12 +208,14 @@ impl RolloutStore {
                     model: m,
                     system_prompt: sp,
                     cwd: c,
+                    customization: cz,
                     ..
                 } => {
                     thread = Some(t);
                     model = m;
                     system_prompt = sp;
                     cwd = c;
+                    customization = cz;
                 }
                 RolloutEvent::NameSet { name: n, .. } => name = Some(n),
                 RolloutEvent::TurnStarted { turn_id, input, .. } => {
@@ -190,10 +231,34 @@ impl RolloutStore {
                         t.items.push(item);
                     }
                 }
-                RolloutEvent::TurnCompleted { turn_id, status, .. } => {
+                RolloutEvent::TurnCompleted {
+                    turn_id, status, error, user_message_uuid, last_message_uuid, ..
+                } => {
                     if let Some(t) = turns.iter_mut().find(|t| t.id == turn_id) {
                         t.status = status;
+                        t.error = error;
                     }
+                    if user_message_uuid.is_some() || last_message_uuid.is_some() {
+                        turn_uuids.insert(turn_id, TurnUuids {
+                            user_message: user_message_uuid,
+                            last_message: last_message_uuid,
+                        });
+                    }
+                }
+                RolloutEvent::CustomizationSet { customization: cz, .. } => customization = cz,
+                RolloutEvent::SettingsSet { settings: st, .. } => {
+                    if let Some(m) = &st.model { model = m.clone(); }
+                    if st.system_prompt.is_some() { system_prompt = st.system_prompt.clone(); }
+                    if st.cwd.is_some() { cwd = st.cwd.clone(); }
+                    settings = st;
+                }
+                RolloutEvent::RolledBack { turns: n, .. } => {
+                    let keep = turns.len().saturating_sub(n as usize);
+                    turns.truncate(keep);
+                }
+                RolloutEvent::SdkSessionSet { sdk_session_uuid: u, resume_at: r, .. } => {
+                    sdk_session_uuid = u;
+                    resume_at = r;
                 }
                 RolloutEvent::Archived { .. } => archived = true,
                 RolloutEvent::Unarchived { .. } => archived = false,
@@ -202,6 +267,14 @@ impl RolloutStore {
         }
 
         let Some(mut thread) = thread else { return Ok(None); };
+        // A turn still in progress when the server stopped can never finish.
+        for t in turns.iter_mut() {
+            if matches!(t.status, TurnStatus::InProgress) {
+                t.status = TurnStatus::Interrupted;
+                t.error.get_or_insert_with(|| "server stopped before the turn finished".into());
+            }
+        }
+        turn_uuids.retain(|id, _| turns.iter().any(|t| &t.id == id));
         thread.turns = turns.clone();
         thread.status = ThreadStatus::NotLoaded;
         thread.updated_at = Some(Utc::now().timestamp());
@@ -213,6 +286,11 @@ impl RolloutStore {
             cwd,
             name,
             archived,
+            customization,
+            settings,
+            turn_uuids,
+            sdk_session_uuid,
+            resume_at,
         }))
     }
 
@@ -228,6 +306,11 @@ pub struct RebuiltThread {
     pub cwd: Option<String>,
     pub name: Option<String>,
     pub archived: bool,
+    pub customization: serde_json::Map<String, serde_json::Value>,
+    pub settings: ThreadSettings,
+    pub turn_uuids: HashMap<String, TurnUuids>,
+    pub sdk_session_uuid: Option<String>,
+    pub resume_at: Option<String>,
 }
 
 /// Resolve the rollout directory: `$CLAUDE_APP_SERVER_SESSIONS_DIR` if set,
@@ -240,4 +323,11 @@ pub fn default_dir() -> PathBuf {
         .or_else(|_| std::env::var("HOME").map(|h| format!("{h}/.claude")))
         .unwrap_or_else(|_| ".claude".into());
     PathBuf::from(home).join("sessions")
+}
+
+/// SDK message UUIDs recorded for one turn.
+#[derive(Debug, Clone, Default)]
+pub struct TurnUuids {
+    pub user_message: Option<String>,
+    pub last_message: Option<String>,
 }

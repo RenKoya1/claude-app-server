@@ -99,6 +99,8 @@ pub mod request {
 pub mod notification {
     // Lifecycle
     pub const INITIALIZED: &str = "initialized";
+    /// Codex `error` notification: a turn failed (`willRetry: false`).
+    pub const ERROR: &str = "error";
 
     // Threads
     pub const THREAD_STARTED: &str = "thread/started";
