@@ -10,8 +10,8 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
-import { platform, arch } from "node:os";
+import { delimiter, dirname, join } from "node:path";
+import { platform, arch, constants as osConstants } from "node:os";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = join(HERE, "..");
@@ -37,9 +37,15 @@ function findBinary() {
   for (const c of candidates) {
     if (existsSync(c)) return c;
   }
+  const postinstall = join(PKG_ROOT, "scripts", "postinstall.mjs");
   throw new Error(
     `claude-app-server binary not found. Tried:\n  ${candidates.join("\n  ")}\n` +
-      `Run \`npm run build\` from the package root, or reinstall the package so the postinstall script downloads the binary.`,
+      `The platform binary is downloaded from GitHub Releases by the package's postinstall script.\n` +
+      `It was skipped or failed if install scripts were blocked (pnpm >= 10, npm allowScripts /\n` +
+      `--ignore-scripts), if CLAUDE_APP_SERVER_SKIP_DOWNLOAD=1 was set, or if the download failed.\n` +
+      `Fix: run the download now (network access to github.com required):\n` +
+      `  node "${postinstall}"\n` +
+      `Behind a mirror, set CLAUDE_APP_SERVER_RELEASE_URL first. From a source checkout, run \`npm run build\` instead.`,
   );
 }
 
@@ -68,13 +74,26 @@ function main() {
     process.exit(127);
   }
 
-  const env = { ...process.env, CLAUDE_APP_SERVER_SIDECAR: sidecar };
+  // The Rust binary spawns the sidecar as `node <sidecar>`. Put the node that
+  // is running this launcher first on PATH so that works even when the host
+  // started us with an absolute node path and no node on PATH (GUI apps,
+  // launchd, systemd units).
+  const nodeDir = dirname(process.execPath);
+  const env = {
+    ...process.env,
+    PATH: process.env.PATH ? `${nodeDir}${delimiter}${process.env.PATH}` : nodeDir,
+    CLAUDE_APP_SERVER_SIDECAR: sidecar,
+  };
   const child = spawn(binary, process.argv.slice(2), {
     stdio: "inherit",
     env,
   });
   child.on("exit", (code, signal) => {
-    if (signal) process.kill(process.pid, signal);
+    if (signal) {
+      // Shell convention: 128 + signal number. Re-raising the signal here
+      // would only hit our own forwarding handler below and exit 0.
+      process.exit(128 + (osConstants.signals[signal] ?? 0));
+    }
     process.exit(code ?? 0);
   });
   child.on("error", (err) => {

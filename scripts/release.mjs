@@ -8,17 +8,27 @@
  *   npm run release major     # bump 0.1.0 -> 1.0.0
  *
  * What it does locally:
- *   1. Verify the working tree is clean and on a release-eligible branch.
- *   2. Verify `gh` is authenticated (needed for the CI workflow).
- *   3. `npm version <bump>` — bumps package.json and creates a git tag.
- *   4. Push the branch + tag to origin.
+ *   1. Verify the working tree is clean and on `main`.
+ *   2. Precheck (CLAUDE.md hard rule): `cargo check --workspace`,
+ *      scripts/build-local.sh (npm ci + tsc + cargo build + stage), sidecar
+ *      typecheck + tests, a smoke test that runs a real turn against the
+ *      freshly built launcher, and the npm pack content/size check.
+ *   3. Verify the tree is still clean and `gh` is authenticated.
+ *   4. `npm version <bump>` — bumps package.json and creates a git tag.
+ *   5. Push the branch + tag to origin.
  *
  * After the tag lands on GitHub, `.github/workflows/release.yml` takes over:
  *   - cross-builds the Rust binary for every supported platform,
- *   - bundles `dist/sidecar` once from the TS source,
- *   - downloads all matrix artifacts onto a single runner,
+ *   - compiles `dist/sidecar` once from the TS source,
+ *   - installs the packed tarball on linux-x64 / linux-arm64 / darwin-arm64
+ *     and runs a turn against it (verify-package),
  *   - publishes `@renkoya1/claude-app-server` to npm and creates the GH
  *     Release with the platform tarballs attached.
+ *
+ * Flags:
+ *   --dry-run     run every check, then stop before `npm version`.
+ *   --skip-smoke  skip the live-turn smoke test (emergency hotfix only;
+ *                 violates the CLAUDE.md hard rule).
  *
  * If you want to publish strictly from this machine (no CI), use
  *   --local
@@ -27,9 +37,17 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { readFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  NATIVE_CLI_FAILURE_MARKERS,
+  agentMessageTexts,
+  dumpOutput,
+  errorResponses,
+  startServer,
+} from "./smoke-driver.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = join(HERE, "..");
@@ -51,10 +69,16 @@ function bail(msg) {
   process.exit(1);
 }
 
-function ensureCleanGit() {
+const RELEASE_BRANCH = "main";
+const SMOKE_MODEL = "claude-haiku-5-5";
+const SMOKE_TURN_TIMEOUT_MS = 120_000;
+
+function ensureCleanGit(when = "") {
   const status = runCapture("git", ["status", "--porcelain"]);
   if (status.status !== 0) bail("git status failed; is this a git repo?");
-  if (status.stdout) bail(`working tree is not clean:\n${status.stdout}\n  commit or stash first.`);
+  if (status.stdout) {
+    bail(`working tree is not clean${when ? ` ${when}` : ""}:\n${status.stdout}\n  commit or stash first.`);
+  }
 }
 
 function currentBranch() {
@@ -85,7 +109,8 @@ function parseArgs(argv) {
     else if (arg === "--dry-run") args.dryRun = true;
     else if (arg === "--skip-smoke") args.skipSmoke = true;
     else if (arg === "--help" || arg === "-h") {
-      console.log(readFileSync(import.meta.url ? fileURLToPath(import.meta.url) : "release.mjs", "utf8").split("\n").slice(0, 30).join("\n"));
+      const src = readFileSync(fileURLToPath(import.meta.url), "utf8");
+      console.log(src.slice(0, src.indexOf("*/") + 2));
       process.exit(0);
     } else if (/^v?\d+\.\d+\.\d+/.test(arg)) {
       args.bump = arg.replace(/^v/, "");
@@ -96,86 +121,124 @@ function parseArgs(argv) {
   return args;
 }
 
-function ensureSmokeTestPasses() {
-  console.log("release: building local artifacts (cargo + tsc + stage)");
+function precheck() {
+  console.log("release: cargo check --workspace");
+  run("cargo", ["check", "--workspace"]);
+
+  console.log("release: building local artifacts (npm ci + tsc + cargo + stage)");
   run("./scripts/build-local.sh", []);
 
-  console.log("release: running smoke test against freshly-built launcher");
-  const smokeInput = [
-    '{"id":1,"method":"initialize","params":{"clientInfo":{"name":"release-smoke","version":"0.0.0"}}}',
-    '{"method":"initialized","params":{}}',
-    '{"id":2,"method":"config/read"}',
-    '{"id":3,"method":"fs/createDirectory","params":{"path":"/tmp/cas_release_smoke"}}',
-    '{"id":4,"method":"fs/writeFile","params":{"path":"/tmp/cas_release_smoke/x","dataBase64":"b2s="}}',
-    '{"id":5,"method":"fs/readFile","params":{"path":"/tmp/cas_release_smoke/x"}}',
-    '{"id":6,"method":"command/exec","params":{"command":["echo","ok"]}}',
-    '{"id":7,"method":"thread/start","params":{"model":"claude-haiku-4-5-20251001"}}',
-    '{"id":8,"method":"thread/loaded/list"}',
-    '{"id":9,"method":"fs/remove","params":{"path":"/tmp/cas_release_smoke"}}',
-    "",
-  ].join("\n");
-
-  const r = spawnSync("node", ["bin/launcher.mjs"], {
-    cwd: PKG_ROOT,
-    input: smokeInput,
-    encoding: "utf8",
-    timeout: 30_000,
-  });
-  if (r.status !== 0) {
-    bail(`smoke test launcher exited with ${r.status}\nstderr:\n${r.stderr}`);
-  }
-  const errCount = (r.stdout.match(/"error":\s*{/g) ?? []).length;
-  if (errCount > 0) {
-    bail(`smoke test produced ${errCount} JSON-RPC error response(s):\n${r.stdout}`);
-  }
-  for (const id of [1, 2, 3, 4, 5, 6, 7, 8, 9]) {
-    if (!r.stdout.includes(`"id":${id},"result"`)) {
-      bail(`smoke test missing response for id=${id}:\n${r.stdout}`);
-    }
-  }
-  console.log("release: smoke test passed (9/9 ids responded with result)");
+  console.log("release: sidecar typecheck + tests");
+  run("npm", ["run", "typecheck"]);
+  run("npm", ["run", "test:sidecar"]);
 }
 
-function ensurePackageSize() {
-  console.log("release: checking npm pack size budget");
-  const r = spawnSync(
-    "npm",
-    ["pack", "--dry-run", "--json"],
-    { cwd: PKG_ROOT, encoding: "utf8", env: { ...process.env, CLAUDE_APP_SERVER_SKIP_DOWNLOAD: "1" } },
-  );
-  if (r.status !== 0) {
-    bail(`npm pack --dry-run failed:\n${r.stderr}`);
-  }
-  let pack;
+async function ensureSmokeTestPasses() {
+  console.log(`release: smoke test against the freshly-built launcher (real turn, model ${SMOKE_MODEL})`);
+  const tmp = mkdtempSync(join(tmpdir(), "cas-release-smoke-"));
+  const fsDir = join(tmp, "fs");
+  const sessions = join(tmp, "sessions");
+  const cwd = join(tmp, "cwd");
+  mkdirSync(sessions);
+  mkdirSync(cwd);
+
+  // Real credentials (claude login / ANTHROPIC_API_KEY) are used on purpose:
+  // the turn must succeed. Rollouts go to a temp dir, and
+  // CLAUDE_CODE_EXECUTABLE is dropped so the SDK has to resolve its own
+  // platform binary.
+  const env = { ...process.env, CLAUDE_APP_SERVER_SESSIONS_DIR: sessions };
+  delete env.CLAUDE_CODE_EXECUTABLE;
+
+  const server = startServer({
+    command: process.execPath,
+    args: [join(PKG_ROOT, "bin", "launcher.mjs")],
+    env,
+    cwd,
+    failMarkers: NATIVE_CLI_FAILURE_MARKERS,
+  });
+
+  const expectResult = async (method, params, opts) => {
+    const res = await server.request(method, params, opts);
+    if (res.error !== undefined || res.result === undefined) {
+      throw new Error(`${method} did not return a result: ${JSON.stringify(res)}`);
+    }
+    return res.result;
+  };
+
+  let failure = null;
   try {
-    const arr = JSON.parse(r.stdout);
-    pack = Array.isArray(arr) ? arr[0] : arr;
+    await expectResult("initialize", { clientInfo: { name: "release-smoke", version: "0.0.0" } });
+    server.notify("initialized");
+    await expectResult("config/read");
+    await expectResult("fs/createDirectory", { path: fsDir });
+    await expectResult("fs/writeFile", { path: join(fsDir, "x"), dataBase64: "b2s=" });
+    const read = await expectResult("fs/readFile", { path: join(fsDir, "x") });
+    if (read.dataBase64 !== "b2s=") throw new Error(`fs/readFile returned ${JSON.stringify(read)}`);
+    await expectResult("command/exec", { command: ["echo", "ok"] });
+
+    const started = await expectResult("thread/start", { model: SMOKE_MODEL, cwd });
+    const threadId = started.thread?.id;
+    if (!threadId) throw new Error(`thread/start returned no thread id: ${JSON.stringify(started)}`);
+    await server.waitFor((m) => m.method === "thread/started" && m.params?.thread?.id === threadId, {
+      label: "thread/started",
+    });
+
+    const turn = await expectResult("turn/start", {
+      threadId,
+      input: [{ type: "text", text: "Reply with the single word OK." }],
+    });
+    const turnId = turn.turn?.id;
+    const completed = await server.waitFor(
+      (m) =>
+        m.method === "turn/completed" &&
+        m.params?.threadId === threadId &&
+        (!turnId || m.params?.turn?.id === turnId),
+      { timeoutMs: SMOKE_TURN_TIMEOUT_MS, label: "turn/completed" },
+    );
+    const status = completed.params.turn?.status;
+    if (status !== "completed") {
+      throw new Error(`turn finished with status ${status}${completed.params.turn?.error ? `: ${completed.params.turn.error}` : ""}`);
+    }
+    const texts = agentMessageTexts(server.messages, completed);
+    if (texts.length === 0) throw new Error("turn completed without an agent message");
+    console.log(`release: smoke turn replied ${JSON.stringify(texts.join("\n"))}`);
+
+    await expectResult("thread/loaded/list");
+    await expectResult("fs/remove", { path: fsDir });
+
+    const errs = errorResponses(server.messages);
+    if (errs.length > 0) throw new Error(`JSON-RPC error response(s): ${JSON.stringify(errs)}`);
   } catch (e) {
-    bail(`could not parse npm pack output: ${e.message}\n${r.stdout}`);
+    failure = e;
   }
-  const tarballBytes = pack.size ?? 0;
-  const unpackedBytes = pack.unpackedSize ?? 0;
-  // Floor is set by the Claude Agent SDK's per-platform ripgrep vendor
-  // binaries (~40 MB across darwin x2 + linux x2). The user-side
-  // postinstall prunes 3 of 4 to bring on-disk size to ~50 MB.
-  // SDK 0.3+ pulled in @anthropic-ai/sdk + MCP runtime + Hono, plus a
-  // pre-built platform binary (`claude-agent-sdk-darwin-arm64` etc.).
-  // The floor moved from ~30 MB to ~65 MB compressed.
-  const TARBALL_CAP = 80 * 1024 * 1024;
-  const UNPACKED_CAP = 260 * 1024 * 1024;
-  console.log(
-    `release: package size ${(tarballBytes / 1024 / 1024).toFixed(1)} MB tarball, ${(unpackedBytes / 1024 / 1024).toFixed(1)} MB unpacked`,
+
+  const exit = failure ? await server.kill() : await server.close();
+  rmSync(tmp, { recursive: true, force: true });
+  if (!failure && exit.code !== 0) failure = new Error(`launcher exited with code=${exit.code} signal=${exit.signal}`);
+  if (failure) {
+    dumpOutput(server, { log: (l) => process.stderr.write(`${l}\n`) });
+    bail(`smoke test failed: ${failure.message}`);
+  }
+  console.log("release: smoke test passed (all requests returned results, turn completed)");
+}
+
+function ensurePackageContents() {
+  console.log("release: checking npm pack contents and size budget");
+  run("node", ["scripts/check-pack.mjs"]);
+}
+
+function warnSkipSmoke() {
+  const bar = "!".repeat(72);
+  process.stderr.write(
+    [
+      bar,
+      "release: --skip-smoke: NOT running the live-turn smoke test.",
+      "release: This bypasses the CLAUDE.md hard rule. Use only for an emergency",
+      "release: hotfix, and run the smoke test by hand before announcing.",
+      bar,
+      "",
+    ].join("\n"),
   );
-  if (tarballBytes > TARBALL_CAP) {
-    bail(
-      `tarball size ${(tarballBytes / 1024 / 1024).toFixed(1)} MB exceeds cap ${(TARBALL_CAP / 1024 / 1024).toFixed(0)} MB`,
-    );
-  }
-  if (unpackedBytes > UNPACKED_CAP) {
-    bail(
-      `unpacked size ${(unpackedBytes / 1024 / 1024).toFixed(1)} MB exceeds cap ${(UNPACKED_CAP / 1024 / 1024).toFixed(0)} MB`,
-    );
-  }
 }
 
 async function main() {
@@ -188,16 +251,20 @@ async function main() {
   ensureCleanGit();
   const branch = currentBranch();
   console.log(`release: on branch ${branch}`);
-
-  // CLAUDE.md hard rule: never publish without smoke test + size check.
-  // Both gates can be disabled with --skip-smoke for emergency hotfixes
-  // (but think twice before doing that).
-  if (!args.skipSmoke) {
-    ensureSmokeTestPasses();
-    ensurePackageSize();
-  } else {
-    console.warn("release: --skip-smoke set; CLAUDE.md hard rule bypassed (use only for hotfixes).");
+  if (branch !== RELEASE_BRANCH) {
+    bail(`releases are cut from ${RELEASE_BRANCH} only (CLAUDE.md); current branch is ${branch}.`);
   }
+
+  // CLAUDE.md hard rule: never publish without the full precheck.
+  precheck();
+  if (args.skipSmoke) {
+    warnSkipSmoke();
+  } else {
+    await ensureSmokeTestPasses();
+  }
+  ensurePackageContents();
+  // build-local.sh must not dirty the tree, or `npm version` below refuses.
+  ensureCleanGit("after the precheck build");
 
   if (args.local) {
     ensureNpmAuthForLocalPublish();

@@ -1,48 +1,44 @@
 #!/usr/bin/env bash
 # Local build pipeline: produces dist/sidecar/ + dist/bin/<platform>/ from
-# this checkout. Used by `npm run build` and when developing against a
-# checked-out package (no postinstall download required).
+# this checkout. Used by `npm run build`, by scripts/release.mjs, and when
+# developing against a checked-out package (no postinstall download needed).
+#
+# dist/sidecar/ holds compiled JS only. The Claude Agent SDK is a regular
+# runtime dependency of the root package, so npm installs it (with the
+# platform-specific native CLI) on the user's machine and dist/sidecar/index.js
+# resolves it by Node's normal upward node_modules lookup.
+#
+# Must leave the git tree clean: release.mjs checks cleanliness before the
+# build and `npm version` refuses to run on a dirty tree afterwards. `npm ci`
+# never rewrites package-lock.json; everything else written here is ignored.
 
 set -euo pipefail
 
 PKG_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$PKG_ROOT"
 
-echo "==> Building TS sidecar (with devDeps for tsc)"
-(
-  cd sidecar
-  npm ci
-  npx tsc -p tsconfig.json
-)
+echo "==> Installing root deps (npm ci --ignore-scripts)"
+npm ci --ignore-scripts --no-audit --no-fund
 
-echo "==> Pruning sidecar to production deps only"
-(
-  cd sidecar
-  # `npm prune` rewrites package-lock.json (e.g. drops `libc` fields),
-  # which dirties the tree mid-release and makes `npm version` bail.
-  # Keep the committed lockfile byte-for-byte.
-  cp package-lock.json package-lock.json.bak
-  trap 'mv -f package-lock.json.bak package-lock.json' EXIT
-  npm prune --omit=dev
-)
+echo "==> Compiling TS sidecar"
+rm -rf sidecar/dist
+npx tsc -p sidecar/tsconfig.json
 
 echo "==> Building Rust binary"
 cargo build --release -p claude-app-server
 
 echo "==> Staging dist/"
 
-# Sidecar artifacts (rebuilt from scratch so stale files do not bloat).
+# Sidecar: compiled JS only (no node_modules, no tests, no sourcemaps; the
+# maps point at sidecar/src/*.ts, which is not shipped).
 rm -rf dist/sidecar
 mkdir -p dist/sidecar
-cp -R sidecar/dist/. dist/sidecar/
-mkdir -p dist/sidecar/node_modules
-rsync -a --delete sidecar/node_modules/ dist/sidecar/node_modules/
-
-# Strip platform-specific binaries we never ship to npm.
-# (Win32 is not in package.json os whitelist; ripgrep ships per-platform
-# in the SDK and the postinstall pass on the user's machine prunes the
-# non-matching ones. We pre-strip win32 to shrink the published tarball.)
-rm -rf "dist/sidecar/node_modules/@anthropic-ai/claude-agent-sdk/vendor/ripgrep/x64-win32" || true
+for f in sidecar/dist/*.js; do
+  case "$f" in
+    *.test.js) ;;
+    *) cp "$f" dist/sidecar/ ;;
+  esac
+done
 
 # Rust binary for the current platform
 UNAME_OS="$(uname -s)"
@@ -63,11 +59,6 @@ TARGET_DIR="dist/bin/$TRIPLE"
 mkdir -p "$TARGET_DIR"
 cp target/release/claude-app-server "$TARGET_DIR/claude-app-server"
 chmod +x "$TARGET_DIR/claude-app-server"
-
-# Patch the sidecar launcher import path so it resolves vendored modules
-# relative to dist/sidecar instead of sidecar/node_modules.
-# (No-op today; the launcher passes through to node which honours
-# node_modules sibling resolution.)
 
 echo "==> Done"
 echo "    sidecar:  dist/sidecar/index.js"
