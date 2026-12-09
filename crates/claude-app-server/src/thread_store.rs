@@ -38,9 +38,6 @@ pub struct StoredThread {
     /// SDK session UUID override. `None` means the UUID part of the thread
     /// id. Replaced when a rollback leaves nothing to resume.
     pub sdk_session_uuid: Option<String>,
-    /// After a rollback: resume the SDK session only up to this message.
-    /// Cleared once a turn completes on the new branch.
-    pub resume_at: Option<String>,
 }
 
 impl StoredThread {
@@ -49,6 +46,17 @@ impl StoredThread {
         self.sdk_session_uuid
             .clone()
             .or_else(|| sdk_uuid_for_thread(&self.thread.id))
+    }
+
+    /// Where the SDK transcript is resumed: the last main-thread message
+    /// of the newest turn that recorded one. Pinning it every time a
+    /// session is opened makes rollback (turns dropped), fork (snapshot at
+    /// fork time) and plain resume all follow the same rule.
+    pub fn resume_point(&self) -> Option<String> {
+        self.turns
+            .iter()
+            .rev()
+            .find_map(|t| self.turn_uuids.get(&t.id).and_then(|u| u.last_message.clone()))
     }
 
     fn is_persisted(&self) -> bool {
@@ -120,7 +128,6 @@ impl ThreadStore {
                 customization: r.customization,
                 turn_uuids: r.turn_uuids,
                 sdk_session_uuid: r.sdk_session_uuid,
-                resume_at: r.resume_at,
             };
             if r.archived {
                 guard.archived.insert(r.thread.id.clone(), stored);
@@ -189,7 +196,6 @@ impl ThreadStore {
             customization: customization.clone(),
             turn_uuids: HashMap::new(),
             sdk_session_uuid: None,
-            resume_at: None,
         });
         drop(guard);
 
@@ -262,7 +268,6 @@ impl ThreadStore {
             customization: src.customization.clone(),
             turn_uuids: src.turn_uuids.clone(),
             sdk_session_uuid: None,
-            resume_at: src.resume_at.clone(),
         };
         guard.threads.insert(new_id.clone(), stored);
         drop(guard);
@@ -436,20 +441,12 @@ impl ThreadStore {
         for id in &dropped {
             stored.turn_uuids.remove(id);
         }
-        // Resume point: the last assistant message of the newest kept turn
-        // that recorded one. Nothing to resume -> start a fresh SDK session.
-        let resume_at = stored
-            .turns
-            .iter()
-            .rev()
-            .find_map(|t| stored.turn_uuids.get(&t.id).and_then(|u| u.last_message.clone()));
-        if drop_count > 0 {
-            if resume_at.is_some() {
-                stored.resume_at = resume_at;
-            } else {
-                stored.sdk_session_uuid = Some(Uuid::now_v7().to_string());
-                stored.resume_at = None;
-            }
+        // The resume point now falls on the newest kept turn. If no kept
+        // turn recorded one, there is nothing to resume: start a fresh SDK
+        // session instead of resuming the full (un-rolled-back) transcript.
+        let fresh_session = drop_count > 0 && stored.resume_point().is_none();
+        if fresh_session {
+            stored.sdk_session_uuid = Some(Uuid::now_v7().to_string());
         }
         stored.thread.turns = stored.turns.clone();
         stored.thread.updated_at = Some(Utc::now().timestamp());
@@ -458,20 +455,21 @@ impl ThreadStore {
             first_dropped_user_message,
         };
         let persist = stored.is_persisted() && drop_count > 0;
-        let (sdk_session_uuid, resume_at) = (stored.sdk_session_uuid.clone(), stored.resume_at.clone());
+        let sdk_session_uuid = stored.sdk_session_uuid.clone();
         drop(guard);
         if persist {
             if let Some(rollouts) = &self.rollouts {
                 rollouts
                     .append(thread_id, RolloutEvent::RolledBack { turns: drop_count as u32, ts: RolloutStore::now() })
                     .await;
-                rollouts
-                    .append(thread_id, RolloutEvent::SdkSessionSet {
-                        sdk_session_uuid,
-                        resume_at,
-                        ts: RolloutStore::now(),
-                    })
-                    .await;
+                if fresh_session {
+                    rollouts
+                        .append(thread_id, RolloutEvent::SdkSessionSet {
+                            sdk_session_uuid,
+                            ts: RolloutStore::now(),
+                        })
+                        .await;
+                }
             }
         }
         Some(outcome)
@@ -712,12 +710,6 @@ impl ThreadStore {
                 last_message: last_message_uuid.clone(),
             });
         }
-        // A turn completed on the post-rollback branch: plain resume now
-        // continues from it, so the resume point is no longer needed.
-        let cleared_resume_at = matches!(status, TurnStatus::Completed)
-            && last_message_uuid.is_some()
-            && stored.resume_at.take().is_some();
-        let sdk_session_uuid = stored.sdk_session_uuid.clone();
         let still_active = stored
             .turns
             .iter()
@@ -753,15 +745,6 @@ impl ThreadStore {
                         ts: RolloutStore::now(),
                     })
                     .await;
-                if cleared_resume_at {
-                    rollouts
-                        .append(thread_id, RolloutEvent::SdkSessionSet {
-                            sdk_session_uuid,
-                            resume_at: None,
-                            ts: RolloutStore::now(),
-                        })
-                        .await;
-                }
             }
         }
         Some(updated_turn)
@@ -839,7 +822,7 @@ mod tests {
         assert_eq!(out.thread.turns.len(), 2);
         assert_eq!(out.first_dropped_user_message.as_deref(), Some("u2"));
         let s = store.get(&id).await.unwrap();
-        assert_eq!(s.resume_at.as_deref(), Some("m1"));
+        assert_eq!(s.resume_point().as_deref(), Some("m1"));
         assert_eq!(s.sdk_session_uuid(), sdk_uuid_for_thread(&id));
     }
 
@@ -850,12 +833,12 @@ mod tests {
         store.rollback(&id, 5).await.unwrap();
         let s = store.get(&id).await.unwrap();
         assert!(s.turns.is_empty());
-        assert!(s.resume_at.is_none());
+        assert!(s.resume_point().is_none());
         assert_ne!(s.sdk_session_uuid(), sdk_uuid_for_thread(&id));
     }
 
     #[tokio::test]
-    async fn completed_turn_clears_resume_point() {
+    async fn resume_point_follows_newest_turn_and_skips_turns_without_one() {
         let store = ThreadStore::new();
         let id = thread_with_turns(&store, 2).await;
         store.rollback(&id, 1).await.unwrap();
@@ -866,7 +849,28 @@ mod tests {
                 ..Default::default()
             })
             .await;
-        assert!(store.get(&id).await.unwrap().resume_at.is_none());
+        assert_eq!(store.get(&id).await.unwrap().resume_point().as_deref(), Some("m-new"));
+        // A failed turn that never got an answer does not move the point.
+        let failed = store.start_turn(&id, vec![]).await.unwrap();
+        store
+            .finish_turn(&id, &failed.id, TurnOutcome { status: TurnStatus::Failed, ..Default::default() })
+            .await;
+        assert_eq!(store.get(&id).await.unwrap().resume_point().as_deref(), Some("m-new"));
+    }
+
+    #[tokio::test]
+    async fn fork_snapshots_the_resume_point_at_fork_time() {
+        let store = ThreadStore::new();
+        let id = thread_with_turns(&store, 1).await;
+        let fork = store.fork(&id, true).await.unwrap();
+        let turn = store.start_turn(&id, vec![]).await.unwrap();
+        store
+            .finish_turn(&id, &turn.id, TurnOutcome {
+                last_message_uuid: Some("m-later".into()),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(store.get(&fork.id).await.unwrap().resume_point().as_deref(), Some("m0"));
     }
 
     #[tokio::test]

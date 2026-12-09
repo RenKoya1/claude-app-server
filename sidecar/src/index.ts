@@ -79,7 +79,11 @@ type SessionOptionsRaw = Record<string, unknown> & {
   bridgeSessionUuid?: string;
   /** For forked threads: SDK session UUID to fork from on first start. */
   bridgeForkFromUuid?: string;
-  /** For rolled-back threads: resume only up to this SDK message UUID. */
+  /**
+   * Resume the transcript only up to this SDK message UUID: the last
+   * message of the thread's newest turn. Pins the branch after a rollback
+   * and the snapshot point of a fork.
+   */
   bridgeResumeAtUuid?: string;
 };
 

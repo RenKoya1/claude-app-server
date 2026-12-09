@@ -70,13 +70,11 @@ pub enum RolloutEvent {
     SettingsSet { settings: ThreadSettings, ts: i64 },
     /// The last `turns` turns were rolled back.
     RolledBack { turns: u32, ts: i64 },
-    /// How the next SDK session for this thread is opened (see
-    /// `StoredThread::sdk_session_uuid` / `resume_at`).
+    /// The thread's SDK session UUID changed (a rollback left nothing to
+    /// resume, so the next session starts fresh under a new id).
     SdkSessionSet {
         #[serde(default)]
         sdk_session_uuid: Option<String>,
-        #[serde(default)]
-        resume_at: Option<String>,
         ts: i64,
     },
     Archived { ts: i64 },
@@ -188,7 +186,6 @@ impl RolloutStore {
         let mut settings = ThreadSettings::default();
         let mut turn_uuids: HashMap<String, TurnUuids> = HashMap::new();
         let mut sdk_session_uuid: Option<String> = None;
-        let mut resume_at: Option<String> = None;
 
         for line in reader.lines() {
             let line = line?;
@@ -256,9 +253,8 @@ impl RolloutStore {
                     let keep = turns.len().saturating_sub(n as usize);
                     turns.truncate(keep);
                 }
-                RolloutEvent::SdkSessionSet { sdk_session_uuid: u, resume_at: r, .. } => {
+                RolloutEvent::SdkSessionSet { sdk_session_uuid: u, .. } => {
                     sdk_session_uuid = u;
-                    resume_at = r;
                 }
                 RolloutEvent::Archived { .. } => archived = true,
                 RolloutEvent::Unarchived { .. } => archived = false,
@@ -290,7 +286,6 @@ impl RolloutStore {
             settings,
             turn_uuids,
             sdk_session_uuid,
-            resume_at,
         }))
     }
 
@@ -310,7 +305,6 @@ pub struct RebuiltThread {
     pub settings: ThreadSettings,
     pub turn_uuids: HashMap<String, TurnUuids>,
     pub sdk_session_uuid: Option<String>,
-    pub resume_at: Option<String>,
 }
 
 /// Resolve the rollout directory: `$CLAUDE_APP_SERVER_SESSIONS_DIR` if set,

@@ -1760,9 +1760,10 @@ impl<'a> SessionOverrides<'a> {
 ///   2. the thread's stored customization (`thread/start` SDK options,
 ///      `agent/define`, `mcpServer/set`, ...)
 ///   3. the per-turn `turn/start` SDK options
-///   4. bridge keys that tell the sidecar which SDK session to open
-///      (resume / fork / rollback point), unless the client set its own
-///      `resume` / `sessionId` / `continue`.
+///   4. bridge keys that tell the sidecar which SDK session to open and
+///      where to resume it (the thread's resume point: last message of its
+///      newest turn), unless the client set its own `resume` /
+///      `sessionId` / `continue`.
 ///
 /// Permission mode, when nobody set `permissionMode` explicitly:
 /// `thread/settings/update` wins; otherwise `default` when the client
@@ -1832,8 +1833,8 @@ fn session_options_for(stored: &StoredThread, o: &SessionOverrides<'_>) -> Sidec
         {
             merged.insert("bridgeForkFromUuid".into(), serde_json::Value::String(src));
         }
-        if let Some(at) = &stored.resume_at {
-            merged.insert("bridgeResumeAtUuid".into(), serde_json::Value::String(at.clone()));
+        if let Some(at) = stored.resume_point() {
+            merged.insert("bridgeResumeAtUuid".into(), serde_json::Value::String(at));
         }
     }
     merged

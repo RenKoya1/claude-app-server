@@ -51,7 +51,7 @@ export interface SessionIdentityInputs {
   sessionUuid?: unknown;
   /** Thread was forked: SDK session UUID of the source thread. */
   forkFromUuid?: unknown;
-  /** Thread was rolled back: resume only up to this message UUID. */
+  /** Resume only up to this message UUID (the thread's newest turn). */
   resumeAtUuid?: unknown;
   /** Does an SDK transcript for this session id exist? */
   exists: (sessionUuid: string) => Promise<boolean>;
