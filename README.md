@@ -556,7 +556,7 @@ and failed / interrupted turns.)
   on Node 22.21+ / 24.5+. Sandboxed environments without outbound HTTP
   need `CLAUDE_APP_SERVER_RELEASE_URL` pointing at a mirror, or
   `npm run build` from a source checkout.
-- An install takes about 280 MB on disk, mostly the Claude Code CLI that
+- An install takes about 470 MB on disk, mostly the Claude Code CLI that
   the Agent SDK installs for your platform.
 
 ## Contributing

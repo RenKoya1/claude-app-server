@@ -26,7 +26,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex as StdMutex;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tracing::{debug, error, info, warn};
@@ -382,6 +382,8 @@ struct Inner {
     /// dropped events on lag). Dead receivers are pruned on send. Lives
     /// outside `Proc` so subscriptions survive a sidecar restart.
     subscribers: Arc<StdMutex<Vec<mpsc::UnboundedSender<SidecarEvent>>>>,
+    /// Set by `shutdown()`: the exit that follows is expected.
+    shutting_down: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -413,6 +415,7 @@ impl SidecarClient {
                 next_id: AtomicU64::new(1),
                 pending: Arc::new(Mutex::new(HashMap::new())),
                 subscribers: Arc::new(StdMutex::new(Vec::new())),
+                shutting_down: AtomicBool::new(false),
             }),
         };
         {
@@ -540,7 +543,11 @@ impl SidecarClient {
         if !was_current {
             return;
         }
-        error!("sidecar process exited; it will be restarted on the next request");
+        if inner.shutting_down.load(Ordering::SeqCst) {
+            debug!("sidecar process exited after shutdown");
+        } else {
+            error!("sidecar process exited; it will be restarted on the next request");
+        }
         let drained: Vec<_> = inner.pending.lock().await.drain().collect();
         for (_, tx) in drained {
             let _ = tx.send(AckResult {
@@ -677,6 +684,7 @@ impl SidecarClient {
     }
 
     pub async fn shutdown(&self) -> anyhow::Result<()> {
+        self.inner.shutting_down.store(true, Ordering::SeqCst);
         let id = self.next_id().await;
         self.dispatch(OutboundCommand::Shutdown { id }).await
     }

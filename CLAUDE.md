@@ -114,7 +114,7 @@ grep -c '"error"' /tmp/cas_verify_out.jsonl   # MUST be 0
 node <repo>/scripts/verify-package.mjs --real --launcher node_modules/.bin/claude-app-server
 
 # Size on user disk: the package itself is ~100 kB plus the downloaded
-# Rust binary (~8 MB); node_modules overall is ~280 MB, mostly the SDK's
+# Rust binary (~8 MB); node_modules overall is ~470 MB, mostly the SDK's
 # platform CLI.
 du -sh node_modules/@renkoya1/claude-app-server/
 ```

@@ -166,7 +166,7 @@ du -sh /tmp/cas-check/node_modules
 ```
 
 Expect `verify-package: PASS` with an agent message. On disk the install
-is roughly 280 MB on darwin-arm64: ~200 MB is the SDK's native Claude CLI
+is roughly 470 MB on darwin-arm64: ~400 MB is the SDK's native Claude CLI
 for the platform, ~45 MB the SDK's peer dependencies that npm installs
 automatically (`@anthropic-ai/sdk`, `@modelcontextprotocol/sdk`, `zod`),
 ~8 MB the Rust binary.
