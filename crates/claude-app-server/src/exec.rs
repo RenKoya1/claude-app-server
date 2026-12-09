@@ -226,11 +226,29 @@ impl ExecRegistry {
         Ok((registration, stdin_rx, kill_signal))
     }
 
+    /// Spawn the command and wait for its result.
     pub async fn run(
         &self,
         params: CommandExecParams,
         out: OutgoingSender,
     ) -> Result<CommandExecResult, ExecError> {
+        self.start(params, out)?.await
+    }
+
+    /// Validate, register the `processId` and spawn the child synchronously,
+    /// returning a future that waits for the result. Once `start` returns,
+    /// `write`/`terminate` for that id work even if the returned future
+    /// hasn't been polled yet — so a dispatcher that runs requests as
+    /// separate tasks should call `start` inline and spawn only the future.
+    /// Must be called within a tokio runtime.
+    pub fn start(
+        &self,
+        params: CommandExecParams,
+        out: OutgoingSender,
+    ) -> Result<
+        impl std::future::Future<Output = Result<CommandExecResult, ExecError>> + Send + 'static,
+        ExecError,
+    > {
         if params.command.is_empty() {
             return Err(ExecError::EmptyCommand);
         }
@@ -265,7 +283,7 @@ impl ExecRegistry {
             Some(pid) => Some(self.register(pid)?),
             None => None,
         };
-        let (_registration, stdin_rx, kill_signal) = match registered {
+        let (registration, stdin_rx, kill_signal) = match registered {
             Some((reg, rx, kill)) => (Some(reg), Some(rx), kill),
             None => (None, None, Arc::new(Notify::new())),
         };
@@ -290,7 +308,7 @@ impl ExecRegistry {
         let mut child = cmd.spawn()?;
         // With `process_group(0)` the leader's pid is the group id.
         let pgid = child.id();
-        let mut group_guard = GroupKillGuard { pgid, armed: true };
+        let group_guard = GroupKillGuard { pgid, armed: true };
 
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
@@ -335,34 +353,42 @@ impl ExecRegistry {
             stop_drain_rx,
         );
 
-        let outcome = run_to_completion(&mut child, pgid, timeout, kill_signal).await;
-        // Leader reaped; don't signal a group id that may be recycled later.
-        group_guard.armed = false;
+        Ok(async move {
+            // Move the guards in whole: with edition-2021 disjoint captures,
+            // `group_guard.armed = false` alone would capture just the bool
+            // and drop (fire) the guard when `start` returns.
+            let mut group_guard = group_guard;
+            let registration = registration;
+            let outcome = run_to_completion(&mut child, pgid, timeout, kill_signal).await;
+            // Leader reaped; don't signal a group id that may be recycled later.
+            group_guard.armed = false;
 
-        // Bounded drain: a grandchild that inherited stdout/stderr (e.g. a
-        // daemon started with `&`) must not hold the response hostage.
-        let drain_timer = tokio::spawn(async move {
-            tokio::time::sleep(DRAIN_GRACE).await;
-            let _ = stop_drain_tx.send(true);
-        });
-        let stdout_bytes = stdout_handle.await.unwrap_or_default();
-        let stderr_bytes = stderr_handle.await.unwrap_or_default();
-        drain_timer.abort();
+            // Bounded drain: a grandchild that inherited stdout/stderr (e.g. a
+            // daemon started with `&`) must not hold the response hostage.
+            let drain_timer = tokio::spawn(async move {
+                tokio::time::sleep(DRAIN_GRACE).await;
+                let _ = stop_drain_tx.send(true);
+            });
+            let stdout_bytes = stdout_handle.await.unwrap_or_default();
+            let stderr_bytes = stderr_handle.await.unwrap_or_default();
+            drain_timer.abort();
 
-        let (exit_code, timed_out) = match outcome {
-            Outcome::Exited(code) => (code, false),
-            Outcome::TimedOut => (-1, true),
-            Outcome::Killed => (-1, false),
-        };
+            // Unregister: the entry is removed and the stdin pump's channel
+            // closes. (Also happens if this future is dropped early.)
+            drop(registration);
 
-        Ok(CommandExecResult {
-            exit_code,
-            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
-            timed_out,
+            let (exit_code, timed_out) = match outcome {
+                Outcome::Exited(code) => (code, false),
+                Outcome::TimedOut => (-1, true),
+                Outcome::Killed => (-1, false),
+            };
+            Ok(CommandExecResult {
+                exit_code,
+                stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+                stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+                timed_out,
+            })
         })
-        // `_registration` drops here: the entry is removed and the stdin
-        // pump's channel closes.
     }
 }
 
@@ -513,6 +539,27 @@ mod tests {
         assert_eq!(r.stdout.trim(), "started");
     }
 
+    fn process_alive(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only checks for existence.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// Poll until `pid` is gone (the orphan is reaped by init) or 2s pass.
+    async fn wait_until_dead(pid: libc::pid_t) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if !process_alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        !process_alive(pid)
+    }
+
+    fn grandchild_pid(stdout: &str) -> libc::pid_t {
+        stdout.trim().lines().last().unwrap().trim().parse().expect("pid line")
+    }
+
     #[tokio::test]
     async fn timeout_kills_whole_process_group() {
         // The leader outlives the deadline and has a grandchild holding the
@@ -520,7 +567,7 @@ mod tests {
         let (out, _rx) = test_out();
         let reg = ExecRegistry::new();
         let p = params(serde_json::json!({
-            "command": ["sh", "-c", "sleep 30 & echo before; wait"],
+            "command": ["sh", "-c", "sleep 30 & echo $!; wait"],
             "timeoutMs": 1000,
         }));
         let started = Instant::now();
@@ -529,7 +576,8 @@ mod tests {
         assert!(r.timed_out, "expected timedOut: true, got {r:?}");
         assert!(elapsed >= Duration::from_millis(900), "returned early: {elapsed:?}");
         assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
-        assert_eq!(r.stdout.trim(), "before");
+        let pid = grandchild_pid(&r.stdout);
+        assert!(wait_until_dead(pid).await, "grandchild {pid} survived the timeout");
     }
 
     #[tokio::test]
@@ -537,7 +585,7 @@ mod tests {
         let (out, mut rx) = test_out();
         let reg = ExecRegistry::new();
         let p = params(serde_json::json!({
-            "command": ["sh", "-c", "echo ready; sleep 30 & wait"],
+            "command": ["sh", "-c", "sleep 30 & echo $!; wait"],
             "processId": "term-1",
             "streamStdoutStderr": true,
             "timeoutMs": 20_000,
@@ -546,18 +594,26 @@ mod tests {
         let started = Instant::now();
         let run = tokio::spawn(async move { reg2.run(p, out).await });
 
-        // Wait for the "ready" delta so the process is registered and running.
-        within(Duration::from_secs(5), async {
+        // Wait for the streamed pid line so the grandchild surely exists.
+        let streamed = within(Duration::from_secs(5), async {
+            let mut text = String::new();
             while let Some(msg) = rx.recv().await {
                 if let JsonRpcMessage::Notification(n) = msg {
                     if n.method == proto::notification::COMMAND_EXEC_OUTPUT_DELTA {
-                        return;
+                        let b64 = n.params.unwrap()["deltaBase64"].as_str().unwrap().to_owned();
+                        let bytes = general_purpose::STANDARD.decode(b64).unwrap();
+                        text.push_str(&String::from_utf8_lossy(&bytes));
+                        if text.ends_with('\n') {
+                            return text;
+                        }
                     }
                 }
             }
-            panic!("outgoing channel closed before ready delta");
+            panic!("outgoing channel closed before pid delta");
         })
         .await;
+        let pid = grandchild_pid(&streamed);
+        assert!(process_alive(pid));
         // Keep draining so the stream readers never block on a full channel.
         tokio::spawn(async move { while rx.recv().await.is_some() {} });
 
@@ -568,6 +624,7 @@ mod tests {
         assert!(!r.timed_out);
         assert_eq!(r.exit_code, -1);
         assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(wait_until_dead(pid).await, "grandchild {pid} survived terminate");
 
         // Entry is gone once the process exits.
         let again = reg
@@ -697,6 +754,46 @@ mod tests {
         drop(registration);
         let r = within(Duration::from_secs(3), reg.run(p, out)).await.unwrap();
         assert_eq!(r.exit_code, 0);
+    }
+
+    #[tokio::test]
+    async fn write_right_after_start_needs_no_retry() {
+        // `start` registers synchronously, so a pipelined write can't race
+        // the spawn even before the result future is polled.
+        let (out, _rx) = test_out();
+        let reg = ExecRegistry::new();
+        let p = params(serde_json::json!({
+            "command": ["cat"],
+            "processId": "pipelined",
+            "timeoutMs": 10_000,
+        }));
+        let fut = reg.start(p, out).expect("start");
+        reg.write(CommandExecWriteParams {
+            process_id: "pipelined".into(),
+            data_base64: Some("aGk=".into()),
+            close_stdin: true,
+        })
+        .await
+        .expect("write immediately after start");
+        let r = within(Duration::from_secs(3), tokio::spawn(fut)).await.unwrap().unwrap();
+        assert_eq!(r.stdout, "hi");
+    }
+
+    #[tokio::test]
+    async fn terminate_right_after_start_is_honoured() {
+        let (out, _rx) = test_out();
+        let reg = ExecRegistry::new();
+        let p = params(serde_json::json!({
+            "command": ["sleep", "30"],
+            "processId": "early-term",
+        }));
+        let fut = reg.start(p, out).expect("start");
+        reg.terminate(CommandExecTerminateParams { process_id: "early-term".into() })
+            .await
+            .expect("terminate immediately after start");
+        let r = within(Duration::from_secs(3), fut).await.unwrap();
+        assert_eq!(r.exit_code, -1);
+        assert!(!r.timed_out);
     }
 
     #[tokio::test]
