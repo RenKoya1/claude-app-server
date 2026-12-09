@@ -457,7 +457,11 @@ pub struct FsRemoveParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FsCopyParams {
+    /// Codex spells this `sourcePath`; both names are accepted.
+    #[serde(alias = "sourcePath")]
     pub source: String,
+    /// Codex spells this `destinationPath`; both names are accepted.
+    #[serde(alias = "destinationPath")]
     pub destination: String,
     #[serde(default)]
     pub recursive: bool,
@@ -499,8 +503,14 @@ pub struct CommandExecParams {
     pub process_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
-    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
-    pub env: std::collections::HashMap<String, String>,
+    /// Environment overrides. A `null` value unsets an inherited variable
+    /// (codex parity); `"env": null` is treated as no overrides.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_exec_env",
+        skip_serializing_if = "std::collections::HashMap::is_empty"
+    )]
+    pub env: std::collections::HashMap<String, Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     #[serde(default)]
@@ -511,6 +521,16 @@ pub struct CommandExecParams {
     pub disable_output_cap: bool,
     #[serde(default)]
     pub stream_stdout_stderr: bool,
+}
+
+fn deserialize_exec_env<'de, D>(
+    deserializer: D,
+) -> Result<std::collections::HashMap<String, Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<std::collections::HashMap<String, Option<String>>>::deserialize(deserializer)?
+        .unwrap_or_default())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -527,7 +547,9 @@ pub struct CommandExecResult {
 #[serde(rename_all = "camelCase")]
 pub struct CommandExecWriteParams {
     pub process_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Base64 stdin bytes. Codex spells this `deltaBase64`; both names are
+    /// accepted. When `closeStdin` is also set, the bytes are written first.
+    #[serde(default, alias = "deltaBase64", skip_serializing_if = "Option::is_none")]
     pub data_base64: Option<String>,
     #[serde(default)]
     pub close_stdin: bool,

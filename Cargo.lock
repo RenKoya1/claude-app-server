@@ -281,6 +281,7 @@ dependencies = [
  "claude-app-server-protocol",
  "claude-app-server-transport",
  "futures-util",
+ "libc",
  "notify",
  "serde",
  "serde_json",
