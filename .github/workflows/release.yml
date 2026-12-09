@@ -34,14 +34,13 @@ jobs:
       matrix:
         include:
           - triple: darwin-arm64
-            os: macos-14
+            os: macos-latest
             rust_target: aarch64-apple-darwin
           - triple: darwin-x64
-            # Cross-compile to Intel from Apple Silicon: macos-13 (Intel)
-            # runners are heavily queued and effectively deprecated; macos-14
-            # builds x86_64-apple-darwin natively with the bundled rustup
-            # toolchain.
-            os: macos-14
+            # Cross-compile to Intel from Apple Silicon: Intel macOS runners
+            # are retired; the arm64 macos-latest image builds
+            # x86_64-apple-darwin with the bundled rustup toolchain.
+            os: macos-latest
             rust_target: x86_64-apple-darwin
           - triple: linux-x64
             os: ubuntu-22.04
@@ -140,7 +139,7 @@ jobs:
           - triple: linux-arm64
             os: ubuntu-22.04-arm
           - triple: darwin-arm64
-            os: macos-14
+            os: macos-latest
     runs-on: ${{ matrix.os }}
     # The original bug hung forever; never let a hang sit for hours.
     timeout-minutes: 15
