@@ -156,16 +156,13 @@ export function errorResponses(messages) {
 
 /** Agent message texts seen in `item/completed` notifications or the completed turn. */
 export function agentMessageTexts(messages, turnCompleted) {
-  const texts = [];
-  for (const m of messages) {
-    if (m.method === "item/completed" && m.params?.item?.type === "agentMessage") {
-      texts.push(m.params.item.text ?? "");
-    }
-  }
-  for (const item of turnCompleted?.params?.turn?.items ?? []) {
-    if (item?.type === "agentMessage") texts.push(item.text ?? "");
-  }
-  return texts.filter((t) => t.trim() !== "");
+  const fromTurn = (turnCompleted?.params?.turn?.items ?? [])
+    .filter((item) => item?.type === "agentMessage")
+    .map((item) => item.text ?? "");
+  const fromItems = messages
+    .filter((m) => m.method === "item/completed" && m.params?.item?.type === "agentMessage")
+    .map((m) => m.params.item.text ?? "");
+  return (fromTurn.length > 0 ? fromTurn : fromItems).filter((t) => t.trim() !== "");
 }
 
 /**
