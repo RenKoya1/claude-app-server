@@ -25,6 +25,7 @@ import {
   HOOK_EVENTS,
   type Options,
   type Query,
+  type SDKMessageOrigin,
   type SDKUserMessage,
   type HookEvent as SdkHookEvent,
   type HookInput,
@@ -510,6 +511,8 @@ function makeHookCallback(
   };
 }
 
+const HUMAN: SDKMessageOrigin = { kind: "human" };
+
 function makeCanUseTool(session: Session): CanUseTool {
   return async (toolName, input, options) => {
     const requestId = newReqId("perm");
@@ -929,6 +932,9 @@ async function handleCommandAsync(cmd: InboundCommand): Promise<void> {
         type: "user",
         uuid: userMessageUuid,
         message: { role: "user", content },
+        // The client is the host relaying its user's input; CLIs treat a
+        // message without an origin as unattributed (fails trust gates).
+        origin: HUMAN,
         parent_tool_use_id: null,
         session_id: session.sdkSessionId ?? session.sessionId,
       } as SDKUserMessage);
@@ -955,6 +961,7 @@ async function handleCommandAsync(cmd: InboundCommand): Promise<void> {
       session.input.push({
         type: "user",
         message: { role: "user", content: steerContent },
+        origin: HUMAN,
         parent_tool_use_id: null,
         session_id: session.sdkSessionId ?? session.sessionId,
       });
@@ -1010,6 +1017,7 @@ async function handleCommandAsync(cmd: InboundCommand): Promise<void> {
       session.input.push({
         type: "user",
         message: { role: "user", content: [{ type: "text", text: "/compact" }] },
+        origin: HUMAN,
         parent_tool_use_id: null,
         session_id: session.sdkSessionId ?? session.sessionId,
       });
