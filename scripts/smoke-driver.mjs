@@ -102,7 +102,7 @@ export function startServer({ command, args = [], env, cwd, failMarkers = [] }) 
       const w = { predicate, resolve: done(resolve), reject: done(reject) };
       const timer = setTimeout(() => {
         waiters.delete(w);
-        reject(new Error(`timed out after ${Math.round(timeoutMs / 1000)}s waiting for ${label}`));
+        reject(new Error(`timed out after ${timeoutMs / 1000}s waiting for ${label}`));
       }, timeoutMs);
       function done(fn) {
         return (v) => {
@@ -126,24 +126,42 @@ export function startServer({ command, args = [], env, cwd, failMarkers = [] }) 
     send({ method, params });
   }
 
-  /** Close stdin and wait for exit; SIGKILL after `timeoutMs`. */
-  async function close({ timeoutMs = 15_000 } = {}) {
-    child.stdin.end();
+  function withTimeout(promise, ms) {
     let timer;
-    const killed = new Promise((resolve) => {
-      timer = setTimeout(() => {
-        child.kill("SIGKILL");
-        resolve(null);
-      }, timeoutMs);
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(null), ms);
     });
-    const result = await Promise.race([exited, killed]);
-    clearTimeout(timer);
-    return result ?? { ...(await exited), killedAfterTimeout: true };
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
   }
 
-  function kill() {
+  // After SIGKILL, give up waiting even if a grandchild keeps our stdio
+  // pipes open (which would delay "close" indefinitely).
+  async function forceKill(graceMs) {
     child.kill("SIGKILL");
-    return exited;
+    return (
+      (await withTimeout(exited, graceMs)) ?? {
+        code: child.exitCode,
+        signal: child.signalCode ?? "SIGKILL",
+        unresponsive: true,
+      }
+    );
+  }
+
+  /** Close stdin and wait for a clean exit; SIGKILL after `timeoutMs`. */
+  async function close({ timeoutMs = 15_000 } = {}) {
+    child.stdin.end();
+    return (await withTimeout(exited, timeoutMs)) ?? forceKill(5_000);
+  }
+
+  /**
+   * Stop the server after a failure: SIGTERM first (the launcher forwards it
+   * to the Rust binary, which tears down the sidecar and the Claude CLI),
+   * SIGKILL after `graceMs`. Always resolves within ~2 x graceMs.
+   */
+  async function kill({ graceMs = 5_000 } = {}) {
+    child.stdin.end();
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+    return (await withTimeout(exited, graceMs)) ?? forceKill(graceMs);
   }
 
   return { child, messages, stdoutLines, stderrLines, send, request, notify, waitFor, close, kill };

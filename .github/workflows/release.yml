@@ -142,6 +142,8 @@ jobs:
           - triple: darwin-arm64
             os: macos-14
     runs-on: ${{ matrix.os }}
+    # The original bug hung forever; never let a hang sit for hours.
+    timeout-minutes: 15
     env:
       TRIPLE: ${{ matrix.triple }}
     steps:
