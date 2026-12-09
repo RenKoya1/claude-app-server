@@ -7,9 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to release (e.g. v0.1.1). Required for manual run."
-        required: true
+        description: "Tag to build (e.g. v0.6.0). Empty = the ref you dispatch from. Required when publish is true."
+        required: false
         type: string
+        default: ""
+      publish:
+        description: "Create the GitHub Release and publish to npm. Leave unchecked for a dry run (build + verify only)."
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -46,6 +52,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -64,6 +72,7 @@ jobs:
           cp target/${{ matrix.rust_target }}/release/claude-app-server dist/bin/${{ matrix.triple }}/claude-app-server
           chmod +x dist/bin/${{ matrix.triple }}/claude-app-server
 
+      # upload-artifact drops the exec bit; consumers chmod +x after download.
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
@@ -77,42 +86,38 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: "npm"
-          cache-dependency-path: sidecar/package-lock.json
-      - name: Install sidecar deps (including dev for tsc)
-        run: npm ci
-        working-directory: sidecar
+          cache-dependency-path: package-lock.json
+      - name: Install deps (dev deps for tsc; no install scripts)
+        run: npm ci --ignore-scripts
+      - name: Type-check and test sidecar
+        run: |
+          npm run typecheck
+          npm run test:sidecar
       - name: Compile sidecar
-        run: npx tsc -p tsconfig.json
-        working-directory: sidecar
-      - name: Prune sidecar to production deps only
-        run: npm prune --omit=dev
-        working-directory: sidecar
+        run: |
+          rm -rf sidecar/dist
+          npx tsc -p sidecar/tsconfig.json
+      # Compiled JS only. The Agent SDK is a dependency of the published
+      # package, so npm installs it (with the native CLI for the user's
+      # platform) on the user's machine; node_modules is never shipped.
       - name: Stage sidecar dist
         run: |
+          set -euo pipefail
           rm -rf dist/sidecar
           mkdir -p dist/sidecar
-          cp -R sidecar/dist/. dist/sidecar/
-          mkdir -p dist/sidecar/node_modules
-          rsync -a --delete sidecar/node_modules/ dist/sidecar/node_modules/
-
-          # We do not publish a win32 npm artifact (package.json os whitelist
-          # is darwin/linux), so the win32 ripgrep vendor binaries are pure
-          # dead weight (~12 MB). Strip them.
-          rm -rf "dist/sidecar/node_modules/@anthropic-ai/claude-agent-sdk/vendor/ripgrep/x64-win32" || true
-
-          # The Claude Agent SDK also ships a `cli.js` that is the full
-          # Claude Code CLI binary. We do not invoke that path from our
-          # sidecar, so it can be deleted to save ~11 MB. Comment out if
-          # the SDK starts requiring it at runtime.
-          # rm -f "dist/sidecar/node_modules/@anthropic-ai/claude-agent-sdk/cli.js" || true
-
-          echo "==> Final sidecar size:"
-          du -sh dist/sidecar
-          du -sh dist/sidecar/node_modules/@anthropic-ai/claude-agent-sdk/vendor/ripgrep || true
+          for f in sidecar/dist/*.js; do
+            case "$f" in
+              *.test.js) ;;
+              *) cp "$f" dist/sidecar/ ;;
+            esac
+          done
+          ls -la dist/sidecar
       - uses: actions/upload-artifact@v4
         with:
           name: sidecar
@@ -120,34 +125,118 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Install the packed tarball the way a user would and run a real turn on
+  # each platform we can test natively. Catches a missing / non-executable
+  # platform CLI ("Native CLI binary ... not found") before anything ships.
+  verify-package:
+    name: verify-package (${{ matrix.triple }})
+    needs: [build-rust, build-sidecar]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - triple: linux-x64
+            os: ubuntu-22.04
+          - triple: linux-arm64
+            os: ubuntu-22.04-arm
+          - triple: darwin-arm64
+            os: macos-14
+    runs-on: ${{ matrix.os }}
+    env:
+      TRIPLE: ${{ matrix.triple }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Download rust binary
+        uses: actions/download-artifact@v4
+        with:
+          name: bin-${{ matrix.triple }}
+          path: dist/bin/${{ matrix.triple }}
+
+      - name: Download sidecar
+        uses: actions/download-artifact@v4
+        with:
+          name: sidecar
+          path: dist/sidecar
+
+      - name: Check package contents
+        run: node scripts/check-pack.mjs
+
+      - name: Pack and install into a fresh project
+        run: |
+          set -euxo pipefail
+          mkdir -p "$RUNNER_TEMP/pack" "$RUNNER_TEMP/install"
+          npm pack --pack-destination "$RUNNER_TEMP/pack"
+          TARBALL="$(ls "$RUNNER_TEMP"/pack/*.tgz)"
+          cd "$RUNNER_TEMP/install"
+          npm init -y > /dev/null
+          CLAUDE_APP_SERVER_SKIP_DOWNLOAD=1 npm install --no-audit --no-fund "$TARBALL"
+          # The GitHub Release for this version may not exist yet, so put the
+          # freshly built binary where postinstall would have.
+          PKG_DIR="$RUNNER_TEMP/install/node_modules/@renkoya1/claude-app-server"
+          mkdir -p "$PKG_DIR/dist/bin/$TRIPLE"
+          cp "$GITHUB_WORKSPACE/dist/bin/$TRIPLE/claude-app-server" "$PKG_DIR/dist/bin/$TRIPLE/claude-app-server"
+          chmod +x "$PKG_DIR/dist/bin/$TRIPLE/claude-app-server"
+          ls -la node_modules/@anthropic-ai/
+
+      - name: Run a turn against the installed package
+        run: node scripts/verify-package.mjs --launcher "$RUNNER_TEMP/install/node_modules/.bin/claude-app-server"
+
   publish:
     name: publish
-    needs: [build-rust, build-sidecar]
+    needs: [build-rust, build-sidecar, verify-package]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-
-      - name: Determine release tag
-        id: tag
-        run: |
-          if [ -n "${{ github.event.inputs.tag }}" ]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=${GITHUB_REF##*/}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Validate package version matches tag
-        run: |
-          PKG_VERSION="v$(node -p "require('./package.json').version")"
-          if [ "$PKG_VERSION" != "${{ steps.tag.outputs.tag }}" ]; then
-            echo "package.json version ($PKG_VERSION) does not match tag (${{ steps.tag.outputs.tag }})" >&2
-            exit 1
-          fi
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           registry-url: "https://registry.npmjs.org"
+
+      # Tag pushes always publish. workflow_dispatch publishes only with
+      # publish=true (and a tag); otherwise it is a dry run.
+      - name: Determine release mode
+        id: mode
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            tag="$GITHUB_REF_NAME"
+            publish=true
+          else
+            tag="$INPUT_TAG"
+            publish="${INPUT_PUBLISH:-false}"
+          fi
+          if [ "$publish" = "true" ] && [ -z "$tag" ]; then
+            echo "publish=true requires the tag input (e.g. v0.6.0)" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish tag=${tag:-<none>}"
+
+      - name: Validate package version matches tag
+        if: steps.mode.outputs.publish == 'true'
+        env:
+          TAG: ${{ steps.mode.outputs.tag }}
+        run: |
+          PKG_VERSION="v$(node -p "require('./package.json').version")"
+          if [ "$PKG_VERSION" != "$TAG" ]; then
+            echo "package.json version ($PKG_VERSION) does not match tag ($TAG)" >&2
+            exit 1
+          fi
 
       - name: Download all rust artifacts
         uses: actions/download-artifact@v4
@@ -184,17 +273,36 @@ jobs:
           done
           ls -la release-assets
 
-      - name: Create GitHub Release with binaries
+      - name: Check package contents
+        run: node scripts/check-pack.mjs
+
+      # Re-runnable: if a previous attempt created the release but npm
+      # publish failed, re-upload the assets instead of failing here.
+      - name: Create or update GitHub Release
+        if: steps.mode.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.mode.outputs.tag }}
         run: |
-          gh release create "${{ steps.tag.outputs.tag }}" \
-            --title "${{ steps.tag.outputs.tag }}" \
-            --generate-notes \
-            release-assets/*.tar.gz
+          set -euo pipefail
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "release $TAG already exists; re-uploading assets"
+            gh release upload "$TAG" release-assets/*.tar.gz --clobber
+          else
+            gh release create "$TAG" \
+              --verify-tag \
+              --title "$TAG" \
+              --generate-notes \
+              release-assets/*.tar.gz
+          fi
 
       - name: npm publish
+        if: steps.mode.outputs.publish == 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          CLAUDE_APP_SERVER_SKIP_DOWNLOAD: "1"
         run: npm publish --access public
+
+      - name: Dry run summary
+        if: steps.mode.outputs.publish != 'true'
+        run: echo "Dry run; skipped GitHub Release and npm publish. Release assets and package contents are above."
