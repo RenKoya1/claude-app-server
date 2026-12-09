@@ -50,10 +50,62 @@ pub enum RolloutEvent {
     Closed { ts: i64 },
 }
 
+/// Most rollout files kept open for appending at once. Beyond this the
+/// least-recently-written handle is closed; it is reopened (append mode) on
+/// its thread's next write. Keeps a long-running server clear of EMFILE.
+const MAX_OPEN_ROLLOUT_HANDLES: usize = 64;
+
+/// Bounded, LRU-evicted set of open rollout files. All appends go through
+/// one lock, so a line is never interleaved with another writer's and a
+/// handle is never evicted mid-write.
+struct HandleCache {
+    files: HashMap<String, CachedHandle>,
+    tick: u64,
+    max_open: usize,
+}
+
+struct CachedHandle {
+    file: File,
+    last_used: u64,
+}
+
+impl HandleCache {
+    fn new(max_open: usize) -> Self {
+        Self { files: HashMap::new(), tick: 0, max_open: max_open.max(1) }
+    }
+
+    fn get_or_open(&mut self, thread_id: &str, path: &Path) -> std::io::Result<&mut File> {
+        self.tick += 1;
+        let tick = self.tick;
+        if !self.files.contains_key(thread_id) && self.files.len() >= self.max_open {
+            let oldest = self
+                .files
+                .iter()
+                .min_by_key(|(_, h)| h.last_used)
+                .map(|(k, _)| k.clone());
+            if let Some(oldest) = oldest {
+                self.files.remove(&oldest);
+            }
+        }
+        let handle = match self.files.entry(thread_id.to_string()) {
+            std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let file = OpenOptions::new().create(true).append(true).open(path)?;
+                v.insert(CachedHandle { file, last_used: tick })
+            }
+        };
+        handle.last_used = tick;
+        Ok(&mut handle.file)
+    }
+}
+
 #[derive(Clone)]
 pub struct RolloutStore {
     dir: PathBuf,
-    inner: Arc<Mutex<HashMap<String, Arc<Mutex<File>>>>>,
+    handles: Arc<Mutex<HandleCache>>,
 }
 
 impl RolloutStore {
@@ -63,7 +115,7 @@ impl RolloutStore {
         }
         Ok(Self {
             dir,
-            inner: Arc::new(Mutex::new(HashMap::new())),
+            handles: Arc::new(Mutex::new(HandleCache::new(MAX_OPEN_ROLLOUT_HANDLES))),
         })
     }
 
@@ -86,36 +138,24 @@ impl RolloutStore {
         thread_id: &str,
         event: RolloutEvent,
     ) -> Result<(), RolloutError> {
-        let handle = {
-            let mut guard = self.inner.lock().await;
-            if let Some(existing) = guard.get(thread_id) {
-                existing.clone()
-            } else {
-                let path = self.thread_path(thread_id);
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let file = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)?;
-                let arc = Arc::new(Mutex::new(file));
-                guard.insert(thread_id.to_string(), arc.clone());
-                arc
-            }
-        };
         let mut line = serde_json::to_string(&event)?;
         line.push('\n');
-        let mut file = handle.lock().await;
-        file.write_all(line.as_bytes())?;
-        file.flush()?;
+        let path = self.thread_path(thread_id);
+        let mut cache = self.handles.lock().await;
+        let file = cache.get_or_open(thread_id, &path)?;
+        let written = file.write_all(line.as_bytes()).and_then(|()| file.flush());
+        if written.is_err() {
+            // Don't keep a broken handle around; the next append reopens.
+            cache.files.remove(thread_id);
+        }
+        written?;
         Ok(())
     }
 
     /// Drop the cached file handle so the next append reopens. Used after
     /// archive/unarchive so the file path stays correct.
     pub async fn forget(&self, thread_id: &str) {
-        self.inner.lock().await.remove(thread_id);
+        self.handles.lock().await.files.remove(thread_id);
     }
 
     /// Replay every rollout file under the dir and reconstruct stored
@@ -240,4 +280,81 @@ pub fn default_dir() -> PathBuf {
         .or_else(|_| std::env::var("HOME").map(|h| format!("{h}/.claude")))
         .unwrap_or_else(|_| ".claude".into());
     PathBuf::from(home).join("sessions")
+}
+
+#[cfg(test)]
+mod handle_cache_tests {
+    use super::*;
+
+    fn scratch_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cas-rollout-test-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn store_with_cap(dir: &Path, max_open: usize) -> RolloutStore {
+        RolloutStore {
+            dir: dir.to_path_buf(),
+            handles: Arc::new(Mutex::new(HandleCache::new(max_open))),
+        }
+    }
+
+    fn lines(store: &RolloutStore, thread_id: &str) -> Vec<RolloutEvent> {
+        std::fs::read_to_string(store.thread_path(thread_id))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid JSONL line"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn open_handles_are_bounded_and_reopen_appends() {
+        let dir = scratch_dir();
+        let store = store_with_cap(&dir, 2);
+        for i in 0..5 {
+            store.append(&format!("t{i}"), RolloutEvent::Archived { ts: i }).await;
+            assert!(store.handles.lock().await.files.len() <= 2);
+        }
+        // t0 was evicted long ago; writing again must reopen in append mode.
+        store.append("t0", RolloutEvent::Closed { ts: 99 }).await;
+        assert_eq!(store.handles.lock().await.files.len(), 2);
+
+        let t0 = lines(&store, "t0");
+        assert_eq!(t0.len(), 2);
+        assert!(matches!(t0[0], RolloutEvent::Archived { ts: 0 }));
+        assert!(matches!(t0[1], RolloutEvent::Closed { ts: 99 }));
+        for i in 1..5 {
+            assert_eq!(lines(&store, &format!("t{i}")).len(), 1);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn least_recently_written_handle_is_evicted() {
+        let dir = scratch_dir();
+        let store = store_with_cap(&dir, 2);
+        store.append("a", RolloutEvent::Archived { ts: 1 }).await;
+        store.append("b", RolloutEvent::Archived { ts: 2 }).await;
+        store.append("a", RolloutEvent::Unarchived { ts: 3 }).await; // a is now fresher
+        store.append("c", RolloutEvent::Archived { ts: 4 }).await; // evicts b
+        {
+            let cache = store.handles.lock().await;
+            assert!(cache.files.contains_key("a"));
+            assert!(cache.files.contains_key("c"));
+            assert!(!cache.files.contains_key("b"));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn default_store_caps_open_handles() {
+        let dir = scratch_dir();
+        let store = RolloutStore::open(dir.clone()).unwrap();
+        for i in 0..(MAX_OPEN_ROLLOUT_HANDLES + 20) {
+            store.append(&format!("t{i}"), RolloutEvent::Closed { ts: i as i64 }).await;
+        }
+        assert_eq!(store.handles.lock().await.files.len(), MAX_OPEN_ROLLOUT_HANDLES);
+        store.forget("t0").await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
