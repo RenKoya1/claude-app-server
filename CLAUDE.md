@@ -12,14 +12,18 @@ release-touching action.
 **Do not run `npm run release` (any variant) until ALL of these have
 passed against the current working tree:**
 
-1. **Workspace build** is clean:
+1. **Workspace build and tests** are clean:
    ```bash
    cargo check --workspace
+   cargo test --workspace
    cargo build --release -p claude-app-server
    ```
-2. **Sidecar type-check + compile** passes:
+2. **Sidecar type-check + tests** pass (the sidecar has no package.json of
+   its own; its dependencies live in the root package):
    ```bash
-   (cd sidecar && npx tsc -p tsconfig.json)
+   npm ci --ignore-scripts
+   npm run typecheck
+   npm run test:sidecar
    ```
 3. **Local artifacts staged** via the canonical pipeline:
    ```bash
@@ -27,16 +31,17 @@ passed against the current working tree:**
    ```
 4. **Smoke test** against the freshly-built launcher succeeds (see
    *Required smoke test* below).
-5. **`npm pack --dry-run`** size is below the budget:
+5. **Package contents** pass the pack check:
    ```bash
-   npm pack --dry-run 2>&1 | grep -E "package size|unpacked size"
+   node scripts/check-pack.mjs
    ```
-   Budget: **tarball ≤ 80 MB**, **unpacked ≤ 260 MB**. The floor is
-   set by the Claude Agent SDK 0.3+ runtime (`@anthropic-ai/sdk`, MCP
-   runtime, Hono, per-platform `claude-agent-sdk-*` binary, and the
-   per-platform ripgrep vendor binaries). If exceeded, investigate —
-   likely a regression in `npm prune --omit=dev` or the win32 ripgrep
-   strip.
+   It fails on bundled `node_modules`, tests, sourcemaps or Rust binaries
+   in the tarball, a missing required file, or a size over budget
+   (**tarball ≤ 1 MB**, **unpacked ≤ 3 MB**; actual ≈ 25 kB). The Agent
+   SDK and its per-platform Claude Code CLI are a normal dependency
+   installed on the user's machine — never bundle them: a tarball built on
+   one platform ships only that platform's CLI (0.5.2 was broken on macOS
+   for exactly this reason).
 6. **Git working tree is clean** and on `main`. No
    `--no-verify`, no force-push to main, no skipping the release
    precheck in `scripts/release.mjs`.
@@ -60,12 +65,13 @@ cat <<'EOF' > /tmp/cas_smoke.jsonl
 {"id":4,"method":"fs/writeFile","params":{"path":"/tmp/cas_smoke/hello.txt","dataBase64":"aGVsbG8="}}
 {"id":5,"method":"fs/readFile","params":{"path":"/tmp/cas_smoke/hello.txt"}}
 {"id":6,"method":"command/exec","params":{"command":["echo","ok"]}}
-{"id":7,"method":"thread/start","params":{"model":"claude-haiku-4-5-20251001"}}
+{"id":7,"method":"thread/start","params":{"model":"claude-haiku-5-5"}}
 {"id":8,"method":"thread/loaded/list"}
 {"id":9,"method":"fs/remove","params":{"path":"/tmp/cas_smoke"}}
 EOF
 
-node bin/launcher.mjs < /tmp/cas_smoke.jsonl > /tmp/cas_smoke_out.jsonl 2>/tmp/cas_smoke.err
+CLAUDE_APP_SERVER_SESSIONS_DIR=$(mktemp -d) \
+  node bin/launcher.mjs < /tmp/cas_smoke.jsonl > /tmp/cas_smoke_out.jsonl 2>/tmp/cas_smoke.err
 echo "exit: $?"
 grep -c '"error"' /tmp/cas_smoke_out.jsonl   # MUST be 0
 cat /tmp/cas_smoke_out.jsonl                  # eyeball results
@@ -73,6 +79,16 @@ cat /tmp/cas_smoke_out.jsonl                  # eyeball results
 
 Expected: exit 0, zero `"error"` lines, every `"id":N` carries a `result`
 object, plus a `thread/started` notification for id 7.
+
+The block above never starts the Claude Code CLI, so it cannot catch a
+missing or non-executable platform CLI. Also run a real turn (uses your
+`claude login` credentials; must print PASS):
+
+```bash
+node scripts/verify-package.mjs --real --launcher bin/launcher.mjs
+```
+
+`npm run release` runs both (plus the precheck) itself.
 
 ---
 
@@ -89,11 +105,18 @@ npm init -y > /dev/null
 npm install "@renkoya1/claude-app-server@${NEW_VERSION}"
 
 # Run the same smoke test against the installed launcher.
-node_modules/.bin/claude-app-server < /tmp/cas_smoke.jsonl > /tmp/cas_verify_out.jsonl
+CLAUDE_APP_SERVER_SESSIONS_DIR=$(mktemp -d) \
+  node_modules/.bin/claude-app-server < /tmp/cas_smoke.jsonl > /tmp/cas_verify_out.jsonl
 grep -c '"error"' /tmp/cas_verify_out.jsonl   # MUST be 0
 
-# Size budget on user disk.
-du -sh node_modules/@renkoya1/claude-app-server/   # ~55 MB after postinstall prune
+# A real turn through the installed package (MUST print PASS). The script
+# lives in the repo checkout, not in the package.
+node <repo>/scripts/verify-package.mjs --real --launcher node_modules/.bin/claude-app-server
+
+# Size on user disk: the package itself is ~100 kB plus the downloaded
+# Rust binary (~8 MB); node_modules overall is ~280 MB, mostly the SDK's
+# platform CLI.
+du -sh node_modules/@renkoya1/claude-app-server/
 ```
 
 If verification fails: **immediately publish a patch** that fixes the
@@ -122,7 +145,7 @@ caches everywhere).
 
 ## Version bump policy
 
-- **patch** — bug fix, doc tweak, sidecar prune, CI workflow change.
+- **patch** — bug fix, doc tweak, CI workflow change.
 - **minor** — new method, new event, new optional param.
 - **major** — wire protocol breakage (renamed method, removed event,
   changed required param shape).
@@ -135,7 +158,8 @@ Pre-1.0 we still try to honor semver. After 1.0 it is binding.
 
 - Touching `bin/launcher.mjs` (changes the entry point users execute).
 - Touching `scripts/postinstall.mjs` (changes install-time behavior).
-- Touching `package.json` `files` / `bin` / `engines` / `os` / `cpu`.
+- Touching `package.json` `files` / `bin` / `engines` / `os` / `cpu` /
+  `dependencies` (e.g. bumping the Agent SDK).
 - Touching `dist/sidecar/` shape (the IPC contract with the Rust side).
 - Bumping the Rust binary (any change under `crates/`).
 - Bumping the sidecar (any change under `sidecar/src/`).
@@ -171,8 +195,11 @@ without a release if they do not change package metadata. Push them to
   to the JSON-RPC surface from clients, not the sidecar protocol.
 - `package.json` `files` whitelist must include only:
   `bin`, `dist/sidecar`, `scripts/postinstall.mjs`, `README.md`,
-  `LICENSE`. Rust binaries come from GH Releases via postinstall — they
+  `LICENSE`. Rust binaries come from GH Releases via postinstall (or the
+  launcher's first-run download when install scripts were blocked) — they
   must **not** be in `files`.
+- `@anthropic-ai/claude-agent-sdk` is a regular `dependency` pinned to an
+  exact version, never bundled (no `node_modules` in the tarball).
 - README on npm comes from the README.md committed at the published
   tag. Edits to README without a release will not show on npm.
 

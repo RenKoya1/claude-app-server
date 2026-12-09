@@ -31,8 +31,9 @@ npm i -g @renkoya1/claude-app-server     # install globally
 
 That's the whole install. `npm install` runs a `postinstall` step that
 downloads the Rust binary for your platform from this package's GitHub
-Release. Supported platforms: `darwin-arm64`, `darwin-x64`, `linux-x64`,
-`linux-arm64`.
+Release (if your package manager blocks install scripts, the launcher
+downloads it on first start instead). Supported platforms:
+`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`.
 
 The package ships:
 - `bin/launcher.mjs` — Node wrapper that exec's the Rust binary.
@@ -307,9 +308,11 @@ itself. End users should use `npx` above.
 ```bash
 git clone https://github.com/RenKoya1/claude-app-server.git
 cd claude-app-server
-npm install                    # installs launcher + sidecar runtime deps
-npm run build                  # cargo build --release + tsc + stage dist/
-node bin/launcher.mjs          # smoke test
+npm ci                         # root deps: Agent SDK + tsc/tsx (postinstall skips the download in a checkout)
+npm run build                  # npm ci + tsc + cargo build --release + stage dist/
+cargo test --workspace         # Rust unit + integration tests
+npm run test:sidecar           # sidecar unit tests
+node bin/launcher.mjs          # run it
 ```
 
 ## Run
@@ -474,8 +477,71 @@ implemented with a different shape:
 | `marketplace/*`, `plugin/*`, `thread/realtime/*`, `windowsSandbox/*`, `feedback/upload` | Not implemented. |
 | `mcpServer/tool/call`       | Not supported by the SDK; MCP tools run through turns.          |
 
-(Real clients should track request ids, route responses, and respect the
-initialize handshake before sending other requests.)
+## Repository layout
+
+```
+claude/
+├── package.json           # npm package manifest (also the sidecar's deps)
+├── bin/launcher.mjs       # `claude-app-server` entry point
+├── scripts/
+│   ├── build-local.sh     # npm ci + tsc + cargo + stage dist/
+│   ├── postinstall.mjs    # download the platform binary (shipped)
+│   ├── release.mjs        # maintainer release flow
+│   ├── check-pack.mjs     # package contents / size check
+│   └── verify-package.mjs # real-turn check of an installed package
+├── dist/
+│   ├── sidecar/           # compiled TS sidecar (shipped)
+│   └── bin/<triple>/      # Rust binary (downloaded, not in the tarball)
+├── crates/                # Rust source (not shipped; use cargo)
+│   ├── claude-app-server/
+│   ├── claude-app-server-protocol/
+│   └── claude-app-server-transport/
+├── sidecar/               # TS source (not shipped)
+│   ├── tsconfig.json
+│   └── src/
+└── README.md
+```
+
+## Building a custom client
+
+The simplest client is just JSON-RPC over a process pipe:
+
+```ts
+import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
+
+const server = spawn("npx", ["claude-app-server"], {
+  stdio: ["pipe", "pipe", "inherit"],
+});
+
+let nextId = 1;
+const pending = new Map<number, (result: any) => void>();
+function request(method: string, params?: unknown): Promise<any> {
+  const id = nextId++;
+  server.stdin.write(JSON.stringify({ id, method, params }) + "\n");
+  return new Promise((resolve) => pending.set(id, resolve));
+}
+
+createInterface({ input: server.stdout }).on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && pending.has(msg.id)) {
+    pending.get(msg.id)!(msg.result ?? msg.error);
+    pending.delete(msg.id);
+  } else if (msg.method === "item/agentMessage/delta") {
+    process.stdout.write(msg.params.delta);
+  } else if (msg.method === "turn/completed") {
+    console.log("\n[done]", msg.params.turn.status, msg.params.tokenUsage);
+  }
+});
+
+await request("initialize", { clientInfo: { name: "demo", version: "0.0.1" } });
+server.stdin.write(JSON.stringify({ method: "initialized", params: {} }) + "\n");
+const { thread } = await request("thread/start", {});
+await request("turn/start", { threadId: thread.id, input: [{ type: "text", text: "hello" }] });
+```
+
+(Real clients should also handle error responses, `error` notifications
+and failed / interrupted turns.)
 
 ## Caveats
 
@@ -483,9 +549,15 @@ initialize handshake before sending other requests.)
   Speak to the JSON-RPC surface, not the sidecar.
 - `claude login` itself is not implemented here. Run the official `claude`
   CLI once to populate credentials.
-- The bundled binary is downloaded on `npm install`. Sandboxed CI
-  environments without outbound HTTP need `CLAUDE_APP_SERVER_RELEASE_URL`
-  pointing at a mirror or `npm run build` from a source checkout.
+- The Rust binary is downloaded from GitHub Releases on `npm install`, or
+  on first start if install scripts were blocked (pnpm ≥ 10, npm
+  `allowScripts`, `--ignore-scripts`). To fetch it ahead of time, run
+  `node <package root>/scripts/postinstall.mjs`. `HTTPS_PROXY` is honoured
+  on Node 22.21+ / 24.5+. Sandboxed environments without outbound HTTP
+  need `CLAUDE_APP_SERVER_RELEASE_URL` pointing at a mirror, or
+  `npm run build` from a source checkout.
+- An install takes about 280 MB on disk, mostly the Claude Code CLI that
+  the Agent SDK installs for your platform.
 
 ## Contributing
 
