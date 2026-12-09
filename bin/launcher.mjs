@@ -8,7 +8,7 @@
  */
 
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { delimiter, dirname, join } from "node:path";
 import { platform, arch, constants as osConstants } from "node:os";
@@ -103,8 +103,15 @@ function main() {
   // started us with an absolute node path and no node on PATH (GUI apps,
   // launchd, systemd units).
   const nodeDir = dirname(process.execPath);
+  let version = "";
+  try {
+    version = JSON.parse(readFileSync(join(PKG_ROOT, "package.json"), "utf8")).version ?? "";
+  } catch {
+    // Reported in `initialize` only; the crate version is the fallback.
+  }
   const env = {
     ...process.env,
+    CLAUDE_APP_SERVER_VERSION: version,
     PATH: process.env.PATH ? `${nodeDir}${delimiter}${process.env.PATH}` : nodeDir,
     CLAUDE_APP_SERVER_SIDECAR: sidecar,
   };

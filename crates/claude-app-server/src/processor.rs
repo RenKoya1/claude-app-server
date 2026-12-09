@@ -251,7 +251,15 @@ impl MessageProcessor {
             .or_else(|_| std::env::var("HOME").map(|h| format!("{h}/.claude")))
             .unwrap_or_else(|_| ".claude".into());
         let result = proto::InitializeResult {
-            user_agent: "claude-app-server/0.1".into(),
+            // The npm package version (set by the launcher); the crate
+            // version when the binary is run directly.
+            user_agent: format!(
+                "claude-app-server/{}",
+                std::env::var("CLAUDE_APP_SERVER_VERSION")
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+            ),
             codex_home: claude_home,
             platform_family: std::env::consts::FAMILY.into(),
             platform_os: std::env::consts::OS.into(),
