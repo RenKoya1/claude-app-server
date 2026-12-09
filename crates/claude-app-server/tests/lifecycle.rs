@@ -185,6 +185,37 @@ fn slow_request_does_not_block_others() {
 }
 
 #[test]
+fn pipelined_requests_run_in_order() {
+    let env = Env::new("ordering");
+    let mut s = env.start();
+    let dir = env.dir.join("pipelined");
+    let file = dir.join("f.txt");
+    // Sent back to back without waiting: each depends on the one before.
+    let mk = s.send_request("fs/createDirectory", json!({ "path": dir }));
+    let wr = s.send_request("fs/writeFile", json!({ "path": file, "dataBase64": "aGk=" }));
+    let rd = s.send_request("fs/readFile", json!({ "path": file }));
+    let exec = s.send_request(
+        "command/exec",
+        json!({ "command": ["cat"], "processId": "p1", "timeoutMs": 10_000 }),
+    );
+    let feed = s.send_request(
+        "command/exec/write",
+        json!({ "processId": "p1", "deltaBase64": "b2s=", "closeStdin": true }),
+    );
+    let ids = [mk, wr, rd, exec, feed];
+    let mut got = std::collections::HashMap::new();
+    while got.len() < ids.len() {
+        let r = s.wait_for("pipelined responses", |v| ids.iter().any(|id| v["id"] == *id));
+        got.insert(r["id"].as_u64().unwrap(), r);
+    }
+    for id in ids {
+        assert!(got[&id].get("result").is_some(), "{}", got[&id]);
+    }
+    assert_eq!(got[&rd]["result"]["dataBase64"], "aGk=");
+    assert_eq!(got[&exec]["result"]["stdout"], "ok");
+}
+
+#[test]
 fn huge_cursor_does_not_crash_the_server() {
     let env = Env::new("cursor");
     let mut s = env.start();

@@ -256,6 +256,7 @@ export interface FsReadDirectoryParams { path: string; }
 export interface FsDirEntry { fileName: string; isDirectory: boolean; isFile: boolean; }
 export interface FsReadDirectoryResult { entries: FsDirEntry[]; }
 export interface FsRemoveParams { path: string; recursive?: boolean; force?: boolean; }
+/** `sourcePath` / `destinationPath` (codex spelling) are accepted too. */
 export interface FsCopyParams { source: string; destination: string; recursive?: boolean; }
 export interface FsWatchParams { path: string; watchId: string; }
 export interface FsWatchResult { path: string; }
@@ -267,12 +268,15 @@ export interface CommandExecParams {
   command: string[];
   processId?: string;
   cwd?: string;
-  env?: Record<string, string>;
+  /** `null` value unsets an inherited variable. */
+  env?: Record<string, string | null> | null;
   timeoutMs?: number;
   disableTimeout?: boolean;
   outputBytesCap?: number;
   disableOutputCap?: boolean;
   streamStdoutStderr?: boolean;
+  /** Keep stdin open for command/exec/write (requires processId). Default: open iff processId is set. */
+  streamStdin?: boolean;
 }
 export interface CommandExecResult {
   exitCode: number;
@@ -282,6 +286,7 @@ export interface CommandExecResult {
 }
 export interface CommandExecWriteParams {
   processId: string;
+  /** `deltaBase64` (codex spelling) is accepted too. */
   dataBase64?: string;
   closeStdin?: boolean;
 }

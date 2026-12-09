@@ -5,8 +5,9 @@
 //!
 //! `fs/watch` uses the cross-platform `notify` crate. Each `fs/watch`
 //! registers a `watch_id`-keyed watcher; `fs/unwatch` cancels it. Changed
-//! paths are coalesced per debounce tick and emitted as `fs/changed`
-//! notifications.
+//! paths are deduplicated and emitted as `fs/changed` notifications at most
+//! 120ms after the first change of a batch (earlier if 4096 distinct paths
+//! are pending), so continuous activity still produces timely batches.
 
 use crate::outgoing::OutgoingSender;
 use base64::{engine::general_purpose, Engine};
@@ -200,6 +201,54 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 // --- watcher --------------------------------------------------------------
 
+/// Paths are flushed at most this long after the first change in a batch.
+const WATCH_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(120);
+/// Flush early once this many distinct paths are pending.
+const WATCH_MAX_BUFFERED_PATHS: usize = 4096;
+
+/// Coalesce raw watcher events into batches of changed paths and hand each
+/// batch to `emit`. Ends when the watcher (sender) is dropped.
+async fn coalesce_watch_events<F, Fut>(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<Event>,
+    window: std::time::Duration,
+    max_paths: usize,
+    mut emit: F,
+) where
+    F: FnMut(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    // Distinct pending paths (sorted, deduplicated as they arrive) and the
+    // flush deadline, armed by the first path of a batch and never pushed
+    // back — steady activity can't starve emission.
+    let mut buffer: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut flush_at: Option<tokio::time::Instant> = None;
+    loop {
+        let flush_now = tokio::select! {
+            maybe_event = rx.recv() => {
+                let Some(ev) = maybe_event else { break };
+                if matches!(
+                    ev.kind,
+                    EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+                ) {
+                    for p in ev.paths {
+                        buffer.insert(p.to_string_lossy().into_owned());
+                    }
+                    if !buffer.is_empty() && flush_at.is_none() {
+                        flush_at = Some(tokio::time::Instant::now() + window);
+                    }
+                }
+                buffer.len() >= max_paths
+            }
+            _ = tokio::time::sleep_until(flush_at.unwrap_or_else(tokio::time::Instant::now)),
+                if flush_at.is_some() => true,
+        };
+        if flush_now && !buffer.is_empty() {
+            flush_at = None;
+            emit(std::mem::take(&mut buffer).into_iter().collect()).await;
+        }
+    }
+}
+
 struct WatchEntry {
     _watcher: RecommendedWatcher,
 }
@@ -220,7 +269,7 @@ impl FsWatchRegistry {
         let path = require_absolute(&params.path)?;
         let canonical = std::fs::canonicalize(&path)?;
         let watch_id = params.watch_id.clone();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
 
         let event_handler = move |res: Result<Event, notify::Error>| {
             if let Ok(ev) = res {
@@ -236,45 +285,22 @@ impl FsWatchRegistry {
         watcher.watch(&canonical, mode)?;
 
         let watch_id_for_pump = watch_id.clone();
-        tokio::spawn(async move {
-            // Coalesce events on a short tick window so we don't spam the
-            // client with thousands of separate paths during a big change.
-            let mut buffer: Vec<String> = Vec::new();
-            loop {
-                tokio::select! {
-                    maybe_event = rx.recv() => {
-                        match maybe_event {
-                            Some(ev) => {
-                                if matches!(
-                                    ev.kind,
-                                    EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-                                ) {
-                                    for p in ev.paths {
-                                        buffer.push(p.to_string_lossy().into_owned());
-                                    }
-                                }
-                            }
-                            None => break,
-                        }
-                    }
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(120)) => {
-                        if !buffer.is_empty() {
-                            let mut paths = std::mem::take(&mut buffer);
-                            paths.sort();
-                            paths.dedup();
-                            out.notify(
-                                proto::notification::FS_CHANGED,
-                                &FsChangedEvent {
-                                    watch_id: watch_id_for_pump.clone(),
-                                    changed_paths: paths,
-                                },
-                            )
-                            .await;
-                        }
-                    }
+        tokio::spawn(coalesce_watch_events(
+            rx,
+            WATCH_COALESCE_WINDOW,
+            WATCH_MAX_BUFFERED_PATHS,
+            move |paths| {
+                let out = out.clone();
+                let watch_id = watch_id_for_pump.clone();
+                async move {
+                    out.notify(
+                        proto::notification::FS_CHANGED,
+                        &FsChangedEvent { watch_id, changed_paths: paths },
+                    )
+                    .await;
                 }
-            }
-        });
+            },
+        ));
 
         self.inner
             .lock()
@@ -291,5 +317,122 @@ impl FsWatchRegistry {
             return Err(FsError::NoSuchWatch(params.watch_id));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cas-fs-test-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn copy_accepts_codex_source_path_destination_path() {
+        let dir = scratch_dir();
+        let src = dir.join("a.txt");
+        let dst = dir.join("nested/b.txt");
+        std::fs::write(&src, b"codex").unwrap();
+        let params: FsCopyParams = serde_json::from_value(serde_json::json!({
+            "sourcePath": src.to_str().unwrap(),
+            "destinationPath": dst.to_str().unwrap(),
+        }))
+        .expect("codex field names accepted");
+        copy(params).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"codex");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn copy_still_accepts_legacy_source_destination() {
+        let params: FsCopyParams = serde_json::from_value(serde_json::json!({
+            "source": "/a",
+            "destination": "/b",
+            "recursive": true,
+        }))
+        .unwrap();
+        assert_eq!(params.source, "/a");
+        assert_eq!(params.destination, "/b");
+        assert!(params.recursive);
+        // Serialization keeps the legacy names (wire output unchanged).
+        let v = serde_json::to_value(&params).unwrap();
+        assert_eq!(v["source"], "/a");
+        assert_eq!(v["destination"], "/b");
+    }
+
+    fn modify_event(path: &str) -> Event {
+        Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
+            .add_path(PathBuf::from(path))
+    }
+
+    type Batches = Arc<std::sync::Mutex<Vec<(std::time::Instant, Vec<String>)>>>;
+
+    fn spawn_pump(
+        window: std::time::Duration,
+        max_paths: usize,
+    ) -> (tokio::sync::mpsc::UnboundedSender<Event>, Batches, tokio::task::JoinHandle<()>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let batches: Batches = Arc::default();
+        let sink = batches.clone();
+        let handle = tokio::spawn(coalesce_watch_events(rx, window, max_paths, move |paths| {
+            sink.lock().unwrap().push((std::time::Instant::now(), paths));
+            async {}
+        }));
+        (tx, batches, handle)
+    }
+
+    #[tokio::test]
+    async fn watch_flushes_under_steady_activity() {
+        // An event every 20ms for 600ms: an idle-reset timer would never
+        // fire; a bounded window must flush several times mid-stream.
+        let window = std::time::Duration::from_millis(120);
+        let (tx, batches, pump) = spawn_pump(window, 4096);
+        let start = std::time::Instant::now();
+        let mut i = 0;
+        while start.elapsed() < std::time::Duration::from_millis(600) {
+            tx.send(modify_event(&format!("/w/f{}", i % 3))).unwrap();
+            i += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let mid_stream = batches.lock().unwrap().len();
+        drop(tx);
+        pump.await.unwrap();
+        assert!(mid_stream >= 2, "only {mid_stream} flushes during a 600ms stream");
+        let first_at = batches.lock().unwrap()[0].0;
+        assert!(
+            first_at.duration_since(start) < std::time::Duration::from_millis(400),
+            "first flush after {:?}",
+            first_at.duration_since(start)
+        );
+        // Each batch is deduplicated.
+        for (_, paths) in batches.lock().unwrap().iter() {
+            let mut sorted = paths.clone();
+            sorted.sort();
+            sorted.dedup();
+            assert_eq!(&sorted, paths);
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_flushes_early_when_buffer_full() {
+        let (tx, batches, pump) = spawn_pump(std::time::Duration::from_secs(10), 100);
+        for i in 0..250 {
+            tx.send(modify_event(&format!("/w/f{i:03}"))).unwrap();
+        }
+        // Two full batches go out long before the 10s window elapses.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while batches.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        {
+            let got = batches.lock().unwrap();
+            assert_eq!(got.len(), 2, "expected two early flushes");
+            assert!(got.iter().all(|(_, p)| p.len() == 100));
+        }
+        drop(tx);
+        pump.await.unwrap();
     }
 }

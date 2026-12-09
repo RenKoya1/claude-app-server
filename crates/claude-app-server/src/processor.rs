@@ -83,18 +83,20 @@ impl MessageProcessor {
     pub async fn handle(self: Arc<Self>, msg: JsonRpcMessage) {
         match msg {
             JsonRpcMessage::Request(req) => {
-                let this = self.clone();
-                tokio::spawn(async move {
-                    let id = req.id.clone();
-                    let method = req.method.clone();
-                    let out = this.out.clone();
-                    let run = AssertUnwindSafe(this.dispatch_request(req)).catch_unwind();
-                    if run.await.is_err() {
-                        error!("handler for {method} panicked");
-                        out.error(id, proto::INTERNAL_ERROR, format!("internal error handling {method}"))
-                            .await;
-                    }
-                });
+                // Requests are handled in arrival order, as in codex, so a
+                // client may pipeline dependent requests (create a directory,
+                // then write into it). Handlers return once the work is
+                // started: turns stream from background listeners and
+                // `command/exec` waits for its process in a background task,
+                // so a long request never blocks the ones behind it.
+                let id = req.id.clone();
+                let method = req.method.clone();
+                let out = self.out.clone();
+                let run = AssertUnwindSafe(self.dispatch_request(req)).catch_unwind();
+                if run.await.is_err() {
+                    error!("handler for {method} panicked");
+                    out.error(id, proto::INTERNAL_ERROR, format!("internal error handling {method}")).await;
+                }
             }
             JsonRpcMessage::Notification(n) => {
                 if n.method == proto::notification::INITIALIZED {
@@ -907,10 +909,26 @@ impl MessageProcessor {
             Ok(v) => v,
             Err(e) => { self.out.error(id, proto::INVALID_PARAMS, format!("{e}")).await; return; }
         };
-        match self.exec_registry.run(p, self.out.clone()).await {
-            Ok(r) => self.out.respond(id, &r).await,
-            Err(e) => self.out.error(id, e.error_code(), format!("{e}")).await,
-        }
+        // Register and spawn inline, so a pipelined command/exec/write or
+        // terminate for this processId finds it; wait in the background.
+        let wait = match self.exec_registry.start(p, self.out.clone()) {
+            Ok(wait) => wait,
+            Err(e) => {
+                self.out.error(id, e.error_code(), format!("{e}")).await;
+                return;
+            }
+        };
+        let out = self.out.clone();
+        tokio::spawn(async move {
+            match AssertUnwindSafe(wait).catch_unwind().await {
+                Ok(Ok(r)) => out.respond(id, &r).await,
+                Ok(Err(e)) => out.error(id, e.error_code(), format!("{e}")).await,
+                Err(_) => {
+                    error!("command/exec panicked");
+                    out.error(id, proto::INTERNAL_ERROR, "internal error handling command/exec").await;
+                }
+            }
+        });
     }
 
     async fn handle_command_exec_write(&self, id: proto::RequestId, params: serde_json::Value) {
@@ -1127,6 +1145,9 @@ impl MessageProcessor {
                 output_bytes_cap: None,
                 disable_output_cap: false,
                 stream_stdout_stderr: false,
+                // Keep the processId (terminate) but give the shell EOF on
+                // stdin, so commands that read stdin don't hang.
+                stream_stdin: Some(false),
             };
             let turn = store
                 .start_turn(&thread_id, vec![proto::InputChunk::Text { text: format!("! {}", params.command.last().cloned().unwrap_or_default()) }])
