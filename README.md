@@ -36,9 +36,12 @@ Release. Supported platforms: `darwin-arm64`, `darwin-x64`, `linux-x64`,
 
 The package ships:
 - `bin/launcher.mjs` — Node wrapper that exec's the Rust binary.
-- `dist/sidecar/` — compiled TypeScript sidecar bundling
-  `@anthropic-ai/claude-agent-sdk`.
-- `dist/bin/<platform>/claude-app-server` — Rust binary for your platform.
+- `dist/sidecar/` — the compiled TypeScript sidecar (plain JS, no bundled
+  `node_modules`).
+- `@anthropic-ai/claude-agent-sdk` as a normal dependency, so npm installs
+  the Claude Code CLI binary for *your* platform alongside it.
+- `dist/bin/<platform>/claude-app-server` — Rust binary for your platform,
+  downloaded by `postinstall`.
 
 ## Authentication
 
@@ -54,8 +57,9 @@ Credential resolution order (same as the official `claude` CLI):
    - Linux / Windows: `~/.claude/.credentials.json`.
 3. AWS Bedrock / Google Vertex credentials, if configured for the SDK.
 
-If the sidecar reports `Native CLI binary for <platform> not found` (e.g.
-after installing the SDK with `--omit=optional`), point it at a `claude`
+If a turn fails with `Native CLI binary for <platform> not found` (the
+SDK's per-platform CLI package was not installed, e.g. because optional
+dependencies were skipped with `--omit=optional`), point it at a `claude`
 binary already on your machine instead of reinstalling:
 
 ```bash
@@ -133,11 +137,11 @@ Common knobs:
 
 | `params` key              | Effect                                                                  |
 |---------------------------|-------------------------------------------------------------------------|
-| `model`                   | Pick the model (`claude-opus-4-7`, `claude-sonnet-4-6`, `claude-haiku-4-5-20251001`, ...). |
-| `systemPrompt`            | Replace the default Claude Code system prompt with your own.            |
+| `model`                   | Pick the model (`claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-fable-5-2`, ...). Omitted → your Claude Code default (or `--model` / `ANTHROPIC_MODEL`). |
+| `systemPrompt`            | Replace the default Claude Code system prompt with your own. Omitted → the Claude Code preset (`{ "type": "preset", "preset": "claude_code" }`), including Claude Code behaviours such as auto-memory. |
 | `cwd`                     | Working directory the agent operates from.                              |
 | `additionalDirectories`   | Extra directories the agent may read/write beyond `cwd`.                |
-| `permissionMode`          | `default` / `acceptEdits` / `bypassPermissions` / `plan` / `dontAsk` / `auto`. |
+| `permissionMode`          | `default` / `acceptEdits` / `bypassPermissions` / `plan` / `dontAsk` / `auto`. Omitted → `bypassPermissions`, or `default` when `bridgeCanUseTool` is on (see *Bridged callbacks*). |
 | `allowedTools`            | Restrict the agent to a tool whitelist (e.g. `["Read", "Grep"]`).       |
 | `disallowedTools`         | Tool blacklist (e.g. `["Bash"]` to forbid shell exec).                  |
 | `maxTurns`                | Cap the autonomous tool-use loop length.                                |
@@ -156,7 +160,7 @@ Example — a SQL-only agent with a DB-backed MCP server:
   "method": "thread/start",
   "id": 1,
   "params": {
-    "model": "claude-sonnet-4-6",
+    "model": "claude-sonnet-5-5",
     "systemPrompt": "You are a SQL expert. Use the `db` MCP to query.",
     "permissionMode": "plan",
     "allowedTools": ["Read", "Grep"],
@@ -210,10 +214,18 @@ bridges them as request/response events:
 { "method": "thread/start", "params": { ..., "bridgeCanUseTool": true, "bridgeHooks": "all" } }
 
 // Then server emits e.g.:
-// {"method":"item/commandExecution/requestApproval","params":{"requestId":"...","tool":"Bash","input":{...}}}
-// Client must reply:
-{ "method": "permission/respond", "id": 99, "params": { "requestId": "...", "result": { "behavior": "allow" } } }
+// {"method":"item/commandExecution/requestApproval","params":{"requestId":"...","sessionId":"thr_...","toolName":"Bash","toolUseId":"...","input":{...}}}
+// Client must reply (allow runs the tool with its original input unless you pass `updatedInput`):
+{ "method": "permission/respond", "id": 99, "params": { "requestId": "...", "decision": { "behavior": "allow" } } }
+// or deny:
+{ "method": "permission/respond", "id": 99, "params": { "requestId": "...", "decision": { "behavior": "deny", "message": "not allowed" } } }
 ```
+
+Approval requests only fire when the SDK actually asks: with
+`bridgeCanUseTool: true` and no explicit `permissionMode`, threads run in
+`default` mode (the global default, `bypassPermissions`, skips every
+check). The SDK waits until you reply, so a client that enables the bridge
+must answer each request.
 
 Same pattern for hooks: server emits `hook/started` / `hook/completed`
 with the hook payload; client optionally replies via `hook/respond`.
@@ -226,11 +238,31 @@ Once a session is running, mutate it without recreating:
 |-----------------------------------|---------------------------------------------------------|
 | `thread/model/set`                | Switch model mid-session.                               |
 | `thread/maxThinkingTokens/set`    | Adjust extended-thinking budget.                        |
-| `agent/define`                    | Add a new programmatic subagent (recreates session).    |
+| `agent/define`                    | Add a new programmatic subagent (recreates the session; the conversation is resumed). |
 | `agent/list` / `agent/remove`     | Inspect / remove current subagents.                     |
-| `mcpServer/set`                   | Reconfigure MCP servers (recreates session).            |
+| `mcpServer/set`                   | Reconfigure MCP servers.                                |
 | `turn/steer`                      | Append user input to the active turn without new turn.  |
-| `turn/interrupt`                  | Abort the active turn.                                  |
+| `turn/interrupt`                  | Interrupt the active turn; it completes with status `interrupted`. |
+
+### Conversations survive restarts
+
+Each thread maps to one Claude Agent SDK session whose id is the UUID in
+the thread id (`thr_<uuid>`). The SDK keeps the transcript, and every time
+the server (re)opens a thread's session it resumes that transcript at the
+thread's newest turn. So the model keeps its context across server
+restarts, `thread/resume`, session recreates (`agent/define`, sidecar
+restarts), and:
+
+- `thread/fork` — the fork starts from the source conversation as it was
+  when forked;
+- `thread/rollback` — the model forgets the rolled-back turns too (with
+  `enableFileCheckpointing: true`, files are rewound as well).
+
+Thread options (permission mode, allowed tools, bridges, …) and settings
+are stored with the thread and survive restarts and forks. Pass your own
+`resume` / `sessionId` / `continue` in `thread/start` to manage SDK
+sessions yourself. Threads created before 0.6 start a fresh SDK session
+on their next turn.
 
 ### Feature parity with Claude Code
 
@@ -261,8 +293,9 @@ thread store, JSON-RPC dispatch) stays intact.
 ### Notes
 
 - The frontend does **not** type-check unknown keys; the SDK rejects
-  malformed shapes and the server emits a `turn/completed` with
-  `isError: true` and the SDK error in `errors[]`.
+  malformed shapes and the turn fails: the server emits an `error`
+  notification and a `turn/completed` whose turn has `status: "failed"`
+  and the SDK's message in `error`.
 - The full SDK `Options` reference:
   https://github.com/anthropics/claude-agent-sdk-typescript
 
@@ -288,7 +321,7 @@ Drive it from your client:
 {
   printf '%s\n' '{"id":1,"method":"initialize","params":{"clientInfo":{"name":"demo","version":"0.1.0"}}}'
   printf '%s\n' '{"method":"initialized","params":{}}'
-  printf '%s\n' '{"id":2,"method":"thread/start","params":{"model":"claude-haiku-4-5-20251001"}}'
+  printf '%s\n' '{"id":2,"method":"thread/start","params":{"model":"claude-haiku-5-5"}}'
   # remember thr_xxx from id:2 result
   printf '%s\n' '{"id":3,"method":"turn/start","params":{"threadId":"thr_xxx","input":[{"type":"text","text":"hello"}]}}'
 } | npx claude-app-server
@@ -304,7 +337,7 @@ followed by a final `turn/completed` with token usage.
 | `ANTHROPIC_MODEL`              | default model when `thread/start` omits one.                            |
 | `ANTHROPIC_API_KEY`            | raw API key. Only needed if you don't use `claude login` for auth.      |
 | `CLAUDE_HOME`                  | reported as `codexHome` in `initialize` (default `~/.claude`).          |
-| `CLAUDE_CODE_EXECUTABLE`       | path to the Claude Code CLI binary passed to the SDK as `pathToClaudeCodeExecutable`. Set this if the SDK's bundled native binary is missing (e.g. installed with `--omit=optional`), for example `CLAUDE_CODE_EXECUTABLE=/opt/homebrew/bin/claude`. A `pathToClaudeCodeExecutable` set explicitly in `thread/start` session options takes precedence. |
+| `CLAUDE_CODE_EXECUTABLE`       | path to the Claude Code CLI binary passed to the SDK as `pathToClaudeCodeExecutable`. Set this if the SDK's per-platform native binary is missing (e.g. optional dependencies were skipped with `--omit=optional`), for example `CLAUDE_CODE_EXECUTABLE=/opt/homebrew/bin/claude`. A `pathToClaudeCodeExecutable` set explicitly in `thread/start` session options takes precedence. |
 | `CLAUDE_APP_SERVER_SIDECAR`    | override the sidecar script path. Auto-set by the launcher.             |
 | `CLAUDE_APP_SERVER_SKIP_DOWNLOAD=1` | skip the postinstall binary download.                              |
 | `CLAUDE_APP_SERVER_RELEASE_URL` | override the binary download template used by postinstall.            |
@@ -317,8 +350,9 @@ The wire protocol mirrors `codex app-server` so a client already written
 against Codex can talk to this server with minimal changes:
 
 - Newline-delimited JSON. `jsonrpc` field omitted.
-- Required `initialize` handshake per connection. Subsequent requests
-  before `initialized` are rejected with code `-32002`.
+- Required `initialize` handshake per connection. Other requests before
+  `initialize` are rejected with code `-32600 Not initialized` (same as
+  codex).
 - Repeated `initialize` calls return `-32003 Already initialized`.
 - When the ingress queue saturates, requests are rejected with code
   `-32001 Server overloaded; retry later.` — retry with backoff.
@@ -357,7 +391,7 @@ against Codex can talk to this server with minimal changes:
 | Method           | Notes                                                                   |
 |------------------|-------------------------------------------------------------------------|
 | `turn/start`     | Stream a turn through the Claude Agent SDK. Tools/MCP/skills/hooks work.|
-| `turn/interrupt` | Abort the in-flight turn via the sidecar's `AbortController`.           |
+| `turn/interrupt` | Interrupt the in-flight turn; it completes with status `interrupted`.   |
 | `turn/steer`     | Append additional user input to the active turn.                        |
 
 #### Models / config
@@ -406,7 +440,11 @@ against Codex can talk to this server with minimal changes:
   `thread/name/updated`, `thread/goal/updated`, `thread/goal/cleared`,
   `thread/closed`.
 - `thread/status/changed` on idle/active transitions.
-- `turn/started`, `turn/completed` (with `tokenUsage`).
+- `turn/started`, `turn/completed` (with `tokenUsage`). The turn's
+  `status` is `completed`, `failed` (with `error`) or `interrupted`.
+- `error` (codex shape: `{ error: { message }, willRetry: false, threadId,
+  turnId }`) when a turn fails — e.g. the CLI could not start, the session
+  died, or the API returned an error.
 - `item/started`, `item/completed`, `item/agentMessage/delta`.
 - `fs/changed` (per `watchId`).
 - `command/exec/outputDelta` (when `streamStdoutStderr: true`).
@@ -421,81 +459,20 @@ against Codex can talk to this server with minimal changes:
 
 ## Gaps vs Codex app-server
 
-These exist in `codex-rs/app-server` but are out of scope for now. A client
-touching them gets `-32601 Method not supported`.
+These exist in `codex-rs/app-server` but are not implemented (a client
+calling a missing method gets `-32601 Method not supported`), or are
+implemented with a different shape:
 
 | Area                        | Status                                                          |
 |-----------------------------|-----------------------------------------------------------------|
-| websocket / unix-socket     | Only `--listen stdio://` is wired up.                           |
-| Persistence                 | Threads + rollouts are RAM-only and lost on restart.            |
-| `process/spawn` / PTY exec  | Use `command/exec`. PTY mode + Windows sandbox not implemented. |
-| `mcpServer*` rich queries   | Stub responses; SDK does not currently expose MCP status APIs.  |
-| `marketplace/*`, `plugin/*` | No plugin/marketplace concept.                                  |
-| `review/start`              | No automated reviewer pipeline.                                 |
-| `thread/realtime/*`         | No realtime / WebRTC bridge.                                    |
-| `feedback/upload`, `windowsSandbox/*`, `experimentalFeature/*`, ... | Not implemented. |
-| `turn/steer`                | Not implemented; AbortController-based interrupt is.            |
-| `thread/compact/start`, `thread/shellCommand`, `thread/inject_items` | Not implemented. |
-| Schema export               | No `generate-ts` / `generate-json-schema` subcommands yet.      |
-
-## Repository layout
-
-```
-claude/
-├── package.json           # npm package manifest
-├── bin/launcher.mjs       # `claude-app-server` entry point
-├── scripts/
-│   ├── build-local.sh     # cargo + tsc + stage dist/
-│   └── postinstall.mjs    # download platform binary on `npm install`
-├── dist/
-│   ├── sidecar/           # compiled TS sidecar (shipped)
-│   └── bin/<triple>/      # Rust binary (shipped)
-├── crates/                # Rust source (not shipped; use cargo)
-│   ├── claude-app-server/
-│   ├── claude-app-server-protocol/
-│   └── claude-app-server-transport/
-├── sidecar/               # TS source (not shipped)
-│   ├── package.json
-│   ├── tsconfig.json
-│   └── src/index.ts
-└── README.md
-```
-
-## Building a custom client
-
-The simplest client is just JSON-RPC over a process pipe:
-
-```ts
-import { spawn } from "node:child_process";
-
-const server = spawn("npx", ["claude-app-server"], {
-  stdio: ["pipe", "pipe", "inherit"],
-});
-
-let nextId = 1;
-function send(method: string, params?: unknown) {
-  const id = nextId++;
-  server.stdin.write(JSON.stringify({ id, method, params }) + "\n");
-  return id;
-}
-
-server.stdout.on("data", (chunk) => {
-  for (const line of chunk.toString().split("\n")) {
-    if (!line.trim()) continue;
-    const msg = JSON.parse(line);
-    if (msg.method === "item/agentMessage/delta") {
-      process.stdout.write(msg.params.delta);
-    } else if (msg.method === "turn/completed") {
-      console.log("\n[done]", msg.params.tokenUsage);
-    }
-  }
-});
-
-send("initialize", { clientInfo: { name: "demo", version: "0.0.1" } });
-server.stdin.write(JSON.stringify({ method: "initialized", params: {} }) + "\n");
-const threadId = "<read from id:1 response>";
-send("turn/start", { threadId, input: [{ type: "text", text: "hello" }] });
-```
+| Approvals                   | Sent as notifications answered with `permission/respond`, not as server→client JSON-RPC requests; no `serverRequest/resolved`. |
+| Item types                  | `toolUse` / `toolResult` instead of `commandExecution` / `fileChange` / `mcpToolCall`; `reasoning` is `{ text }`. |
+| Account / auth              | `account/read` only; no `account/login/*`, `account/logout`, `account/rateLimits/*`. Run `claude login`. |
+| `config/read`, `model/list` | Simpler shapes than codex (`config/read` is flat; model entries lack reasoning-effort fields). |
+| `process/spawn` / PTY exec  | Use `command/exec`. No PTY mode, no resize, no sandbox.         |
+| `thread/revert`, `thread/delete`, `thread/search` | Not implemented (`thread/rollback` is).         |
+| `marketplace/*`, `plugin/*`, `thread/realtime/*`, `windowsSandbox/*`, `feedback/upload` | Not implemented. |
+| `mcpServer/tool/call`       | Not supported by the SDK; MCP tools run through turns.          |
 
 (Real clients should track request ids, route responses, and respect the
 initialize handshake before sending other requests.)
